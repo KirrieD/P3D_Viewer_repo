@@ -112,7 +112,7 @@ def launch_import(blender, manifests):
     import sys
     import time
 
-    inbox = Path(tempfile.gettempdir()) / 'p3d_viewer_blender_v4'
+    inbox = Path(tempfile.gettempdir()) / 'p3d_viewer_blender_v5'
     inbox.mkdir(exist_ok=True)
     bridge = Path(__file__).with_name('blender_package_bridge.py')
     with tempfile.NamedTemporaryFile(dir=inbox, suffix='.pending', delete=False) as file:

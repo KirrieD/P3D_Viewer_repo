@@ -1,6 +1,7 @@
 """Executed inside Blender. Jobs are consumed by a Blender application timer."""
 import importlib
 import json
+import re
 import shutil
 from pathlib import Path
 import sys
@@ -10,11 +11,13 @@ from mathutils import Matrix, Vector
 
 
 AXES = Matrix(((1, 0, 0), (0, 0, -1), (0, 1, 0)))
+# DZOB swaps Y and Z from P3D, while our OBJ writer also flips the new Y.
+NATIVE_PROXY_AXES = Matrix.Diagonal((1, -1, 1, 1))
 
 
 def _import_obj(path, collection):
     before = set(bpy.data.objects)
-    bpy.ops.wm.obj_import(filepath=str(path), forward_axis='NEGATIVE_Y', up_axis='Z')
+    bpy.ops.wm.obj_import(filepath=str(path), forward_axis='Y', up_axis='Z')
     imported = [obj for obj in bpy.data.objects if obj not in before and obj.type == 'MESH']
     if not imported:
         raise ValueError(f'No mesh found in {path}')
@@ -67,6 +70,45 @@ def _native_plugin(path):
     raise RuntimeError('Нужен DayZ Object Builder (DZOB) для Blender.')
 
 
+def _proxy_path(path):
+    return path.replace('\\', '/').strip('/').casefold().removesuffix('.p3d')
+
+
+def _import_native_previews(manifest, data, imported):
+    anchors = {}
+    for obj in imported:
+        proxy = obj.a3ob_properties_object_proxy
+        if obj.type != 'MESH' or not proxy.is_a3_proxy:
+            continue
+        obj.hide_set(True)
+        obj.hide_render = True
+        # Keep each LOD's triangle for export and display one preview per attachment.
+        lod = obj.parent.a3ob_properties_object
+        priority = (lod.lod != '0', lod.resolution)
+        key = _proxy_path(proxy.proxy_path), proxy.proxy_index
+        if key not in anchors or priority < anchors[key][0]:
+            anchors[key] = priority, obj
+
+    if not data.get('proxies'):
+        return
+    folder = manifest.parent
+    for record in json.loads((folder / data['proxies']).read_text(encoding='utf-8')):
+        name = record.get('name', '').casefold().removeprefix('proxy:')
+        match = re.fullmatch(r'(.+)\.(\d+)', name)
+        if not record.get('mesh') or match is None:
+            continue
+        key = _proxy_path(match[1]), int(match[2])
+        entry = anchors.pop(key, None)
+        if entry is None:
+            continue
+        anchor = entry[1]
+        for obj in _import_obj(folder / record['mesh'], anchor.users_collection[0]):
+            obj.name = f'Вложение: {key[0].rsplit("/", 1)[-1]} {key[1]}'
+            obj.data.transform(NATIVE_PROXY_AXES)
+            obj.data.flip_normals()
+            obj.parent = anchor
+
+
 def _import_native(manifest, data):
     folder = manifest.parent
     plugin = _native_plugin(data.get('addon_path'))
@@ -81,7 +123,7 @@ def _import_native(manifest, data):
             if config.is_worth_writing(odol):
                 config.write_file([(source.stem, odol)], str(original_config))
     before = set(bpy.data.objects)
-    result = bpy.ops.dzob.import_p3d(filepath=str(source), absolute_paths=False,
+    result = bpy.ops.dzob.import_p3d(filepath=str(source), absolute_paths=False, proxy_action='SEPARATE',
                                     additional_data={'NORMALS', 'FLAGS', 'PROPS', 'MASS', 'SELECTIONS', 'UV', 'MATERIALS'})
     if 'FINISHED' not in result:
         raise ValueError(f'Не удалось импортировать {source.name}')
@@ -113,6 +155,7 @@ def _import_native(manifest, data):
             if pair in channels:
                 _material(folder, channels[pair], material.name, material)
                 configured.add(material)
+    _import_native_previews(manifest, data, imported)
     bpy.ops.object.select_all(action='DESELECT')
     for obj in meshes:
         obj.select_set(True)

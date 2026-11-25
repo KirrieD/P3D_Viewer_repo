@@ -54,7 +54,9 @@ def event_key(event):
         return ''
     if len(key) == 1:
         key = key.upper()
-    return '+'.join([name for name, bit in (('Ctrl', 4), ('Shift', 1), ('Alt', 8 if sys.platform != 'win32' else 0x20008))
+    # Tk for Windows reserves Mod1 (0x0008) for Num Lock.
+    alt_mask = 0x20000 if sys.platform == 'win32' else 0x0008
+    return '+'.join([name for name, bit in (('Ctrl', 4), ('Shift', 1), ('Alt', alt_mask))
                      if event.state & bit] + [key])
 
 
