@@ -172,6 +172,7 @@ def _return_native(manifest):
 class P3DV_OT_return_model(bpy.types.Operator):
     bl_idname = 'p3dv.return_model'
     bl_label = 'Вернуть P3D в Viewer'
+    bl_description = 'Return P3D to Viewer'
 
     def execute(self, context):
         obj = context.active_object
@@ -230,6 +231,7 @@ def import_package(manifest):
 def start(inbox):
     inbox = Path(inbox)
     bpy.utils.register_class(P3DV_OT_return_model)
+    bpy.types.TOPBAR_MT_file_export.append(_draw_viewer_return)
 
     def poll():
         (inbox / 'alive').touch()
@@ -255,6 +257,10 @@ def start(inbox):
         return 1.0
 
     bpy.app.timers.register(poll, first_interval=0.0, persistent=True)
+
+
+def _draw_viewer_return(self, _context):
+    self.layout.operator(P3DV_OT_return_model.bl_idname, text='P3D Viewer (.p3d) — вернуть модель')
 
 
 if __name__ == '__main__' and '--' in sys.argv:
