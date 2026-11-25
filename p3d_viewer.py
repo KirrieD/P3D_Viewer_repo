@@ -1,4 +1,5 @@
 from pathlib import Path
+from button_tooltips import ButtonTooltips
 # -*- coding: utf-8 -*-
 import os, sys, struct, ctypes, re, io, subprocess, tempfile, json, queue, threading, datetime, hashlib, time
 import glob as _glob
@@ -41,7 +42,7 @@ try:
 except Exception:
     EMBEDDED_CONFIGS = {}
 
-VERSION    = 'v0.1.68'
+VERSION    = 'v0.1.69'
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MIKERO     = r'C:\Program Files (x86)\Mikero\DePboTools\bin'
 DERAP_EXE  = os.path.join(MIKERO, 'DeRap.exe')
@@ -3933,6 +3934,7 @@ class App:
         self._hub_signature = None
         self._hub_active = False
         self.theme = self._effective_theme()
+        self._button_tips = ButtonTooltips(root, self._T)
         self.root.title(f'P3D Viewer {VERSION}')
         self.root.geometry('1600x900')
         # v2.9: минимальный размер чтобы UI не схлопывался
@@ -4018,7 +4020,7 @@ class App:
         self._tw_labels.append((w, 'bg_side', 'fg_label', 'section'))
         return w
 
-    def _btn(self, parent, text, cmd, accent=False):
+    def _btn(self, parent, text, cmd, accent=False, *, hint=None):
         T = self._T()
         relief = T.get('btn_relief', 'flat')
         # v0.1.53: откат к tk.Button (CSS-подход не покрыл все labels/buttons)
@@ -4031,6 +4033,8 @@ class App:
                       activeforeground=T['accent_fg']  if accent else T['btn_fg'],
                       bd=0, anchor='w')
         self._tw_buttons.append((w, 'accent' if accent else 'normal'))
+        if hint:
+            w._tooltip_text = hint
         return w
 
     def _ind(self, widget, on):
@@ -4117,10 +4121,12 @@ class App:
         self._scene_positions = {}
         self._scene_vectors = {}
         self._undo_stack, self._redo_stack = [], []
-        self._toggle_btn = self._btn(toolbar_frame, '◀', self._toggle_sidebar)
+        self._toggle_btn = self._btn(toolbar_frame, '◀', self._toggle_sidebar,
+                                     hint='Показать или свернуть левую панель инструментов.')
         self._toggle_btn.configure(takefocus=True, padx=6, pady=0)
         self._toggle_btn.pack(side=tk.LEFT, padx=(6, 0))
-        self._rp_toggle_btn = self._btn(toolbar_frame, '▶', self._toggle_right_panel)
+        self._rp_toggle_btn = self._btn(toolbar_frame, '▶', self._toggle_right_panel,
+                                        hint='Показать или свернуть список загруженных моделей.')
         self._rp_toggle_btn.configure(takefocus=True, padx=6, pady=0)
         self._rp_toggle_btn.pack(side=tk.RIGHT, padx=(0, 6))
         workspace_mode = tk.StringVar(value='Стол')
@@ -4282,24 +4288,8 @@ class App:
             btn.bind('<Leave>', lambda e, b=btn, k=key: b.config(
                 fg=self._T()['accent_bg'] if self._active_icon[0] == k else self._T().get('fg_label', self._T()['fg_text'])))
 
-            # Tooltip
-            def _show_tip(e):
-                tip = tk.Toplevel(self.root)
-                tip.overrideredirect(True)
-                tip.wm_geometry(f'+{e.x_root+30}+{e.y_root-4}')
-                tk.Label(tip, text=tooltip_text, bg=T['bg_widget'], fg=T['fg_text'],
-                         font=(T['font_fam'], 8),
-                         padx=8, pady=4,
-                         highlightbackground=T['bg_sep'],
-                         highlightthickness=1).pack()
-                def _hide():
-                    try: tip.destroy()
-                    except: pass
-                tip.after(1600, _hide)
-                btn.bind('<Leave>', lambda e2, h=_hide, b=btn, k=key: (h(), b.config(
-                    fg=self._T()['accent_bg'] if self._active_icon[0] == k else self._T()['fg_muted'])))
-
-            btn.bind('<Enter>', lambda e, b=btn, st=_show_tip: (b.config(fg=self._T()['fg_text']), st(e)))
+            self._button_tips.attach(btn, tooltip_text)
+            self._button_tips.attach(btn_outer, tooltip_text)
 
             return _click
 
@@ -4319,11 +4309,11 @@ class App:
             'proxy':    '⊕',
         }
         _icon_names = {
-            'mods':     'Меню',
-            'mats':     'Материалы',
-            'textures': 'Текстуры',
-            'file':     'Файл',
-            'proxy':    'Прокси',
+            'mods':     'Открыть основные команды Viewer и настройки управления.',
+            'mats':     'Настроить группы материалов, прозрачность и пороги фильтрации.',
+            'textures': 'Назначить текстуры, карты нормалей и изменить освещение.',
+            'file':     'Открыть или конвертировать модель и посмотреть ошибки загрузки.',
+            'proxy':    'Посмотреть, разместить и отредактировать точки крепления.',
         }
         for k in _icon_strip_order:
             _make_icon_btn(k, _icon_icons[k], _icon_names[k])
@@ -4343,6 +4333,7 @@ class App:
         settings_btn.bind('<Button-1>', lambda e: self._open_theme_editor())
         settings_btn.bind('<Enter>', lambda e: settings_btn.config(fg=T['fg_text']))
         settings_btn.bind('<Leave>', lambda e: settings_btn.config(fg=T.get('fg_label', T['fg_text'])))
+        self._button_tips.attach(settings_btn, 'Открыть настройки темы и компоновки интерфейса.')
 
         # ── Панели контента (по одной на каждую иконку) ───────────────────────
 
@@ -5358,6 +5349,7 @@ class App:
                             font=(T['font_fam'], T['font_sz'] - 1),
                             anchor='w', padx=8, pady=4,
                             activebackground=T['bg_widget'])
+        hdr_btn._tooltip_text = f'Развернуть или свернуть секцию «{title}».'
         hdr_btn.pack(fill=tk.X)
 
         content = tk.Frame(outer, bg=T['bg_side'])
@@ -5906,7 +5898,8 @@ class App:
                 lock_btn.pack(side=tk.LEFT)
                 self._proxy_row_btns.append((eye_btn, lock_btn))
                 self._btn(row, disp,
-                          lambda ii=i: self._select_proxy_from_sidebar(ii)
+                          lambda ii=i: self._select_proxy_from_sidebar(ii),
+                          hint=f'Выбрать точку {disp} для редактирования координат и модели.'
                           ).pack(side=tk.LEFT, fill=tk.X, expand=True)
                 for widget in (row, *row.winfo_children()):
                     widget.bind('<MouseWheel>', self._scroll_proxy_list)
@@ -10449,8 +10442,9 @@ class App:
                     except Exception as _e:
                         _dbg(f'collapse toggle error: {_e}')
 
-                chev.bind('<Button-1>', lambda e, fn=_toggle: fn())
-                hdr.bind('<Button-1>', lambda e, fn=_toggle: fn())
+                for widget in (chev, hdr):
+                    widget.bind('<Button-1>', lambda e, fn=_toggle: fn())
+                    self._button_tips.attach(widget, 'Развернуть или свернуть список моделей этого мода.')
 
                 # Рендер моделей мода (отступ слева) — внутри mod_content
                 for idx, state in items:
@@ -10472,12 +10466,14 @@ class App:
                                            highlightthickness=1,
                                            highlightbackground='#f38ba8',
                                            command=lambda i=idx: self._close_model(i))
+                    close_btn._tooltip_text = 'Закрыть модель и убрать её из рабочей области.'
                     close_btn.pack(side=tk.RIGHT)
                     lbl = tk.Label(row, text=name, bg=bg, fg=fg,
                                    font=(T['font_fam'], T['font_sz'] - 1),
                                    cursor='hand2', anchor='w')
                     lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
                     lbl.bind('<Button-1>', lambda e, i=idx: self._switch_to_model(i))
+                    self._button_tips.attach(lbl, f'Сделать {name} активной моделью.')
                     existing_rows[idx] = {
                         'row': row,
                         'label': lbl,

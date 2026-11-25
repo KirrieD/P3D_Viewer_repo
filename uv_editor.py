@@ -42,6 +42,7 @@ class UVEditor(tk.Toplevel):
             field.grid(row=1, column=i)
             self.fields.append(field)
         self.apply_button = ttk.Button(form, text='Применить', command=self.apply)
+        self.apply_button._tooltip_text = 'Применить сдвиг, масштаб и угол к UV выбранных граней.'
         self.apply_button.grid(row=1, column=5, padx=6)
         ttk.Button(form, text='Отменить', command=undo).grid(row=1, column=6)
         ttk.Button(form, text='Повторить', command=redo).grid(row=2, column=6)
