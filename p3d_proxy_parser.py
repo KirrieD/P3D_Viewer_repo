@@ -12,6 +12,67 @@ import struct
 import re
 
 
+def read_odol_proxies(data, lod_index):
+    """Read the proxy records at the start of one DayZ ODOL LOD."""
+    if len(data) < 12 or data[:4] != b'ODOL':
+        return None
+    version, count = struct.unpack_from('<II', data, 4)
+    if version not in (53, 54, 55, 56) or not 0 <= lod_index < count <= 256:
+        return None
+    # The starts and ends are parallel arrays indexed by LOD. On disk the
+    # ranges are contiguous, but their order differs from the LOD order.
+    end_marker = struct.pack('<I', len(data))
+    candidates = set()
+    offset = 12 + 4 * count
+    while (hit := data.find(end_marker, offset)) >= 0:
+        offset = hit + 1
+        for index in range(count):
+            table = hit - 4 * (count + index)
+            if table < 12 + 4 * count or table + 8 * count > len(data):
+                continue
+            starts = struct.unpack_from(f'<{count}I', data, table)
+            ends = struct.unpack_from(f'<{count}I', data, table + 4 * count)
+            ranges = sorted(zip(starts, ends))
+            if (all(table + 8 * count <= a < b <= len(data) for a, b in ranges)
+                    and all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))):
+                candidates.add((starts[lod_index], ends[lod_index]))
+    if len(candidates) != 1:
+        return None
+    start, end = candidates.pop()
+    if start + 4 > end:
+        return None
+    size, = struct.unpack_from('<I', data, start)
+    cursor = start + 4
+    if size > (end - cursor) // 66:
+        return None
+    proxies = []
+    for _ in range(size):
+        name_end = data.find(b'\0', cursor, min(end, cursor + 4096))
+        if name_end <= cursor or name_end + 65 > end:
+            return None
+        try:
+            name = data[cursor:name_end].decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+        if any(ord(c) < 32 for c in name):
+            return None
+        transform = name_end + 1
+        fields = struct.unpack_from('<12fI', data, transform)
+        sequence = fields[12]
+        name = name.removeprefix('proxy:').replace('/', '\\')
+        name = re.sub(r'\.\d+$', '', name)
+        proxies.append({
+            'name': f'proxy:{name}.{sequence:03d}',
+            'pos': list(fields[9:12]),
+            'mat': list(fields[:9]),
+            'idx': sequence,
+            '_file_offset': transform,
+            '_file_orig_floats': list(fields[:12]),
+        })
+        cursor = transform + 64
+    return proxies
+
+
 def _read_file(path):
     with open(path, 'rb') as f:
         return f.read()

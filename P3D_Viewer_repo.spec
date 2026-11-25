@@ -1,11 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+root = Path(SPECPATH)
+runtime_files = [
+    'embedded_configs.py', 'cpp_parser.py', 'p3d_proxy_parser.py', 'proxy_index.py',
+    'blender_package_bridge.py',
+]
+stock_proxies = ('backpack_1.p3d', 'chemlight.p3d', 'walkietalkie.p3d')
 
 a = Analysis(
-    ['O:\\Users\\KirrieD\\Desktop\\Dev_DoS\\Cast_Prog\\P3D_Viewer_repo\\p3d_viewer.py'],
+    [str(root / 'p3d_viewer.py')],
     pathex=[],
     binaries=[],
-    datas=[('embedded_configs.py', '.'), ('proxies', 'proxies'), ('cpp_parser.py', '.'), ('p3d_proxy_parser.py', '.'), ('proxy_index.py', '.')],
+    datas=[(str(root / name), '.') for name in runtime_files] + [
+        (str(root / '_internal' / 'proxies' / name), 'proxies') for name in stock_proxies
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -32,7 +42,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['O:\\Users\\KirrieD\\Desktop\\Dev_DoS\\Cast_Prog\\P3D_Viewer_repo\\icon.ico'],
+    icon=[str(root / 'icon.ico')],
 )
 coll = COLLECT(
     exe,

@@ -3,10 +3,22 @@ import os, sys, struct, ctypes, re, io, subprocess, tempfile, json, queue, threa
 import glob as _glob
 import winreg as _winreg
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 import tkinter as tk
 from tkinter import filedialog, messagebox, colorchooser, ttk, scrolledtext
 import numpy as np
 from PIL import Image
+from proxy_library import ProxyLibrary, reference_path, valid_transform
+from p3d_proxy_parser import read_odol_proxies
+from mod_browser import ModBrowser
+from mod_workspace import ModWorkspace, dayz_tools_root, normalized, run_tool
+from third_party.dzob_odol_reader.dzob.compression import LZO_Error, lzo1x_decompress
+from odol56 import load_odol56
+from blender_package import launch_import, write_model_package
+from hub_appearance import find_hub_theme, read_hub_palette
+from viewer_controls import EDIT_FIELDS, TOGGLE_ACTIONS, binding_dialog, event_key, read_bindings
+from mesh_workspace import pick_triangle, scene_layout, transform_uv
+from uv_editor import UVEditor
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -28,7 +40,7 @@ try:
 except Exception:
     EMBEDDED_CONFIGS = {}
 
-VERSION    = 'v0.1.54'
+VERSION    = 'v0.1.66'
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MIKERO     = r'C:\Program Files (x86)\Mikero\DePboTools\bin'
 DERAP_EXE  = os.path.join(MIKERO, 'DeRap.exe')
@@ -37,6 +49,10 @@ _EXE_DIR  = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) els
 LOG_DIR   = os.path.join(_EXE_DIR, 'log')       # лог анализа DLL
 DBG_DIR   = os.path.join(_EXE_DIR, 'debuglog')  # полный трейс работы программы
 PROXIES_DIR = os.path.join(_EXE_DIR, 'proxies')
+
+
+def _proxy_preview_key(proxy):
+    return reference_path(proxy.get('name', '')), proxy.get('_preview_variant')
 
 # ── Флаги логирования (ON по умолчанию для детальной диагностики) ─────────
 _log_enabled = True   # запись namedsel_*.txt в log/
@@ -581,7 +597,7 @@ def _embed_proxies_to_p3d(p3d_path, proxies):
         return False, f'Ошибка записи P3D: {e}'
 
 
-def _find_proxy_file(proxy_name, unpacked_dir):
+def _find_proxy_file(proxy_name, unpacked_dir, *, exact=False):
     """
     Given proxy name like 'proxy:\\DZ\\gear\\radio\\walkietalkie.001'
     or 'proxy:/DZ/characters/proxies/walkietalkie.p3d',
@@ -627,6 +643,16 @@ def _find_proxy_file(proxy_name, unpacked_dir):
     found = _try_candidates(rel_p3d)
     if found:
         return found
+    if exact:
+        suffix = os.sep + rel_p3d.casefold()
+        matches = [
+            os.path.join(root, file)
+            for root, _, files in os.walk(unpacked_dir)
+            for file in files
+            if file.casefold() == os.path.basename(rel_p3d).casefold()
+            and os.path.join(root, file).casefold().endswith(suffix)
+        ]
+        return matches[0] if len(matches) == 1 else None
     # Fallback: search by p3d filename only (any subfolder)
     target_name = os.path.basename(rel_p3d).lower()
     for root, dirs, files in os.walk(unpacked_dir):
@@ -634,120 +660,6 @@ def _find_proxy_file(proxy_name, unpacked_dir):
             if f.lower() == target_name:
                 return os.path.join(root, f)
     return None
-
-
-def _copy_proxy_to_local(src_path, proxies_dir):
-    """Copy proxy .p3d to local proxies/ folder. Returns dest path."""
-    import shutil
-    os.makedirs(proxies_dir, exist_ok=True)
-    dest = os.path.join(proxies_dir, os.path.basename(src_path))
-    if not os.path.exists(dest):
-        try:
-            shutil.copy2(src_path, dest)
-        except Exception:
-            pass
-    return dest
-
-
-def _is_blender_running():
-    """Проверяет запущен ли blender.exe через tasklist."""
-    try:
-        out = subprocess.check_output(
-            ['tasklist', '/FI', 'IMAGENAME eq blender.exe', '/NH'],
-            creationflags=subprocess.CREATE_NO_WINDOW
-        ).decode('utf-8', 'replace')
-        return 'blender.exe' in out.lower()
-    except Exception:
-        return False
-
-
-_BLENDER_BRIDGE_SCRIPT = r'''
-import bpy, sys, os, threading, time, json
-
-QUEUE_FILE = os.path.join(os.environ.get('TEMP', ''), 'p3d_blender_queue.txt')
-_imported = set()
-
-def _dayz_to_blender_pos(pos):
-    # DayZ Y-up → Blender Z-up: (X, Y, Z) → (X, -Z, Y)
-    return (pos[0], -pos[2], pos[1])
-
-def _dayz_to_blender_rot(mat9):
-    # mat9 = (Xx,Xy,Xz, Yx,Yy,Yz, Zx,Zy,Zz) column-major X,Y,Z basis
-    # Convert to Blender 3x3 rotation matrix (row-major for mathutils.Matrix)
-    import mathutils
-    # DayZ columns → Blender rows (Y-up → Z-up conversion applied)
-    # Blender X = DayZ X, Blender Y = -DayZ Z, Blender Z = DayZ Y
-    # Column mapping: B_right=DayZ_X, B_fwd=-DayZ_Z, B_up=DayZ_Y
-    Xx,Xy,Xz = mat9[0], mat9[1], mat9[2]  # DayZ X-col (right)
-    Yx,Yy,Yz = mat9[3], mat9[4], mat9[5]  # DayZ Y-col (up)
-    Zx,Zy,Zz = mat9[6], mat9[7], mat9[8]  # DayZ Z-col (forward)
-    # Blender rows: [right_x, right_y, right_z], [fwd_x, fwd_y, fwd_z], [up_x, up_y, up_z]
-    blender_mat = mathutils.Matrix([
-        [Xx, -Xz,  Xy],
-        [-Zx, Zz, -Zy],
-        [Yx, -Yz,  Yy],
-    ])
-    return blender_mat.to_euler()
-
-def import_proxies(proxy_json):
-    if not os.path.exists(proxy_json): return
-    try:
-        import mathutils
-        proxies = json.load(open(proxy_json, encoding='utf-8'))
-        for prx in proxies:
-            raw_name = prx.get('name', 'proxy')
-            short_name = raw_name.split('\\')[-1].replace('.p3d', '')
-            short_name = short_name.split('/')[-1]
-            # Strip trailing .001, .002 etc
-            base_name = short_name.rsplit('.', 1)[0] if '.' in short_name else short_name
-            disp_name = f'PROXY_{base_name}_{prx.get("idx", 0):03d}'
-            pos = _dayz_to_blender_pos(prx['pos'])
-            mat9 = prx['mat']
-            empty = bpy.data.objects.new(disp_name, None)
-            bpy.context.collection.objects.link(empty)
-            empty.location = pos
-            try:
-                empty.rotation_euler = _dayz_to_blender_rot(mat9)
-            except Exception:
-                pass
-            empty.empty_display_type = 'ARROWS'
-            empty.empty_display_size = 0.06
-    except Exception as e:
-        print(f'[P3D Bridge] proxy import error: {e}')
-
-def import_obj(path):
-    if not os.path.exists(path): return
-    bpy.ops.wm.obj_import(filepath=path)
-    # Try to import companion proxy JSON
-    base = os.path.splitext(path)[0]
-    proxy_json = base + '_proxies.json'
-    import_proxies(proxy_json)
-
-def _watch_queue():
-    while True:
-        time.sleep(1)
-        try:
-            if not os.path.exists(QUEUE_FILE): continue
-            with open(QUEUE_FILE, 'r', encoding='utf-8') as f:
-                paths = [l.strip() for l in f if l.strip()]
-            new_paths = [p for p in paths if p not in _imported]
-            if new_paths:
-                for p in new_paths:
-                    _imported.add(p)
-                    import_obj(p)
-        except Exception:
-            pass
-
-argv = sys.argv
-if '--' in argv:
-    objs = argv[argv.index('--') + 1:]
-    for obj in objs:
-        _imported.add(obj)
-        import_obj(obj)
-
-t = threading.Thread(target=_watch_queue, daemon=True)
-t.start()
-'''
 
 
 def _load_item_config(model_name):
@@ -1217,12 +1129,6 @@ COLOR_NAMES = {
 _SECTION_NAMES = ['ФАЙЛ', 'ТЕКСТУРЫ (ручной выбор)', 'МАТЕРИАЛЫ', 'КОНВЕРТАЦИЯ']  # v3.1.8: ВИД удалён
 
 
-def _load_theme():
-    settings = _load_app_settings()
-    name = settings.get('theme_name', 'Teal Dark')
-    return PRESET_THEMES.get(name, PRESET_THEMES.get('Teal Dark', DEFAULT_THEME)).copy()
-
-
 def _save_theme(t):
     try:
         json.dump(t, open(THEME_FILE, 'w', encoding='utf-8'), indent=2, ensure_ascii=False)
@@ -1281,7 +1187,11 @@ void main() {
     vec2 uv = base_uv;
     vec4 col = u_has_tex == 1 ? texture2D(u_diff, uv)
                                : vec4(0.53, 0.71, 0.98, 1.0);
-    float alpha = u_alpha == 1 ? col.a : 1.0;
+    // Alpha materials are drawn twice: opaque fragments write depth, while
+    // only genuinely translucent fragments are blended in the second pass.
+    float alpha = u_alpha == 0 ? 1.0 : col.a;
+    bool solid = alpha >= 0.998;
+    if ((u_alpha == 1 && !solid) || (u_alpha == 2 && (solid || alpha <= 0.0039))) discard;
     if (u_lit == 0) {
         gl_FragColor = vec4(col.rgb * 0.25, alpha);
         return;
@@ -1301,7 +1211,7 @@ void main() {
     float d1 = abs(dot(N, L1));
     float d2 = abs(dot(N, L2));
     vec3 amb  = vec3(0.30);
-    vec3 diff = vec3(1.1)*d0 + vec3(0.6,0.6,0.65)*d1 + vec3(0.4)*d2;
+    vec3 diff = vec3(0.50)*d0 + vec3(0.26,0.26,0.28)*d1 + vec3(0.16)*d2;
     vec3 lit  = clamp(amb + diff, 0.0, 2.0) * col.rgb * u_brightness;
     gl_FragColor = vec4(clamp(lit, 0.0, 1.0), alpha);
 }
@@ -1411,57 +1321,53 @@ def _read_paa_python(path):
         exp = max(1,(w+3)//4) * max(1,(h+3)//4) * (16 if is_dxt5 else 8)
         if len(raw) < exp: raw = _bi_lzss(raw, exp)
         return _dxt_to_rgba(raw, w, h, is_dxt5)
-    if magic != 0xFF01:
+    if magic not in (0xFF01, 0xFF05):
         raise ValueError(f'Неизвестный PAA magic: {hex(magic)}')
-    off = 2; mip_offsets = []
-    for _ in range(30):
-        if off + 12 > len(data): break
-        tag    = data[off:off + 8]
-        length = struct.unpack_from('<I', data, off + 8)[0]
-        tag_s  = tag.decode('latin-1', errors='replace')
-        off   += 12
-        if length > len(data): break
-        if tag_s == 'GGATSFFO' and length >= 4:
-            mip_offsets = [o for o in struct.unpack_from(f'<{length//4}I', data, off) if o > 0]
-        off += length
-        if tag == b'\x00' * 8: break
+    is_dxt5 = magic == 0xFF05
+    offset, mip_offsets, swizzle = 2, (), None
+    while data[offset:offset + 4] == b'GGAT' and offset + 12 <= len(data):
+        tag = data[offset:offset + 8]
+        length = struct.unpack_from('<I', data, offset + 8)[0]
+        offset += 12
+        if offset + length > len(data):
+            break
+        if tag == b'GGATSFFO' and length >= 4 and length % 4 == 0:
+            mip_offsets = struct.unpack_from(f'<{length // 4}I', data, offset)
+        elif tag == b'GGATZIWS' and length == 4:
+            swizzle = data[offset:offset + 4]
+        offset += length
     if not mip_offsets:
         raise ValueError('GGATSFFO не найден')
-    offsets = sorted(mip_offsets) + [len(data)]
-    best_rgba = best_size = None
-    for i in range(len(offsets) - 1):
-        s, e = offsets[i], offsets[i + 1]
-        if s + 4 > len(data): continue
-        w_enc = struct.unpack_from('<H', data, s)[0]
-        h     = struct.unpack_from('<H', data, s + 2)[0]
-        w     = w_enc & 0x7FFF
-        if not w or not h: continue
-        if w_enc & 0x8000:
-            comp = data[s + 4:e]
-            for dxt5 in (False, True):
-                exp = max(1,(w+3)//4) * max(1,(h+3)//4) * (16 if dxt5 else 8)
-                try:
-                    dxt = _bi_lzss(comp, exp)
-                    if sum(b == 0x20 for b in dxt[:512]) / min(512, len(dxt)) > 0.6: continue
-                    return _dxt_to_rgba(dxt, w, h, dxt5)
-                except Exception: continue
-        else:
-            if s + 7 > len(data): continue
-            ds  = struct.unpack_from('<H', data, s + 4)[0]
-            raw = data[s + 7: s + 7 + ds]
-            if len(raw) < ds: continue
-            try:
-                rgba = _dxt_to_rgba(raw, w, h, False)
-                if best_size is None or w * h > best_size:
-                    best_rgba, best_size = rgba, w * h
+    for start in mip_offsets:
+        if start <= 0 or start + 7 > len(data):
+            continue
+        encoded_width, height = struct.unpack_from('<HH', data, start)
+        width = encoded_width & 0x7FFF
+        length = int.from_bytes(data[start + 4:start + 7], 'little')
+        end = start + 7 + length
+        if not width or not height or end > len(data):
+            continue
+        raw = data[start + 7:end]
+        expected = ((width + 3) // 4) * ((height + 3) // 4) * (16 if is_dxt5 else 8)
+        try:
+            if encoded_width & 0x8000:
+                _, raw = lzo1x_decompress(io.BytesIO(raw), expected)
+            if len(raw) == expected:
+                rgba = _dxt_to_rgba(raw, width, height, is_dxt5)
+                if swizzle is not None:
+                    # The tag orders outputs A/R/G/B, and native DXT channels are R/G/B/A.
+                    result = np.empty_like(rgba)
+                    for channel, code in zip((3, 0, 1, 2), swizzle):
+                        if code & 8:
+                            result[:, :, channel] = 255
+                        elif code & 4:
+                            result[:, :, channel] = 255 - rgba[:, :, (3, 0, 1, 2)[code & 3]]
+                        else:
+                            result[:, :, channel] = rgba[:, :, (3, 0, 1, 2)[code & 3]]
+                    rgba = result
                 return rgba
-            except Exception: continue
-    if best_rgba is not None:
-        bh, bw = best_rgba.shape[:2]
-        if max(bw, bh) <= 128:
-            img = Image.fromarray(best_rgba).resize((512, 512), Image.LANCZOS)
-            best_rgba = np.array(img, dtype=np.uint8)
-        return best_rgba
+        except (LZO_Error, OSError, ValueError, IndexError, struct.error):
+            continue
     raise ValueError('Нет читаемых мипмапов')
 
 
@@ -1472,17 +1378,72 @@ def read_paa(path):
 
 # ── RVMAT parser ───────────────────────────────────────────────────────────
 
+@lru_cache(maxsize=1)
+def _default_dayz_tools():
+    return dayz_tools_root()
+
+
+@lru_cache(maxsize=2)
+def _vanilla_texture_workspace(cache):
+    tools = _default_dayz_tools()
+    if tools:
+        addons = tools.with_name('DayZ') / 'Addons'
+        if addons.is_dir():
+            return ModWorkspace(addons, cache, tools).scan()
+    return None
+
+
 def _derap(path):
-    if not os.path.exists(DERAP_EXE): return None
+    with tempfile.TemporaryDirectory() as temp:
+        output = os.path.join(temp, 'material.txt')
+        tools = _default_dayz_tools()
+        commands = []
+        if tools:
+            commands.append((tools / 'Bin/CfgConvert/CfgConvert.exe', ['-txt', '-dst', output, path]))
+        if os.path.isfile(DERAP_EXE):
+            commands.append((DERAP_EXE, [path, output]))
+        for program, args in commands:
+            try:
+                run_tool(program, args, temp, timeout=10)
+                with open(output, encoding='utf-8-sig', errors='replace') as file:
+                    return file.read()
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                continue
+    return None
+
+
+def _solid_paa(reference):
+    match = re.fullmatch(r'#[\(]argb,\d+,\d+,\d+[\)]color[(]([^()]*)[)]', reference, re.IGNORECASE)
+    if not match:
+        return None
     try:
-        tmp = path + '.tmp_derap.txt'
-        subprocess.run([DERAP_EXE, path, tmp], capture_output=True, timeout=10,
-                       creationflags=_NO_WIN)
-        if os.path.exists(tmp):
-            txt = open(tmp, errors='replace').read()
-            os.unlink(tmp)
-            return txt
-    except Exception: pass
+        red, green, blue, alpha = (float(value) for value in match[1].split(',')[:4])
+        values = np.array([red, green, blue, alpha])
+        if np.all(np.isfinite(values)):
+            return np.rint(np.clip(values, 0, 1) * 255).astype(np.uint8).reshape(1, 1, 4)
+    except ValueError:
+        pass
+    return None
+
+
+def _default_material_alpha(path):
+    if not path:
+        return False
+    if path.startswith('#'):
+        solid = _solid_paa(path)
+        return solid is not None and int(solid[0, 0, 3]) < 255
+    return os.path.splitext(path.casefold())[0].endswith('_ca')
+
+
+def _indexed_asset(index, reference):
+    parts = normalized(reference).split('/')
+    paths = {path for key, path in index.items() if key.split('/')[-1] == parts[-1]}
+    for count in range(len(parts), min(2, len(parts)) - 1, -1):
+        tail = '/'.join(parts[-count:])
+        matches = [path for path in paths if normalized(path) == tail
+                   or normalized(path).endswith('/' + tail)]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
     return None
 
 
@@ -1590,12 +1551,13 @@ def _load_via_dll(path):
         if '--p3d-subproc' in sys.argv:
             print(f'[subproc] op() rc={op_rc} glc={glc(p3d)}', file=sys.stderr, flush=True)
 
-        best_lod, best_nt = None, 0
+        best_lod, best_nt, best_lod_index = None, 0, None
         for li in range(glc(p3d)):
             lod = gl_(p3d, li)
             if lod:
                 nt = gnt(p3d, lod)
-                if nt > best_nt: best_nt = nt; best_lod = lod
+                if nt > best_nt:
+                    best_nt, best_lod, best_lod_index = nt, lod, li
         if '--p3d-subproc' in sys.argv:
             print(f'[subproc] best_lod={best_lod} best_nt={best_nt}', file=sys.stderr, flush=True)
         if not best_lod: return None, None, None, 0, '', [], [], []
@@ -1950,6 +1912,11 @@ def _load_via_dll(path):
         _write_log('dll_sections.txt', dll_log)
 
         # ── Read proxies from best_lod ─────────────────────────────────────────
+        with open(path, 'rb') as file:
+            structured_proxies = read_odol_proxies(file.read(), best_lod_index)
+        if structured_proxies is not None:
+            return pts, uvs, nrms, nf, tex_hint, face_mats, mat_list, structured_proxies
+
         proxies = []
         try:
             gprx = fn('?p3d_get_proxy_table@DeP3d@@QEAAPEAULodProxy@@PEBXPEA_K@Z', V, V, V, V)
@@ -2102,7 +2069,6 @@ def _try_faces(data, start, n, max_v):
 
 _CACHE_DIR     = os.path.join(_EXE_DIR, 'cache')
 _TEX_CACHE_DIR = os.path.join(_CACHE_DIR, 'tex')   # кэш декодированных текстур (.npy)
-_IDX_CACHE_DIR = os.path.join(_CACHE_DIR, 'idx')   # кэш индекса PAA файлов (.json)
 
 
 def _tex_cache_key(path):
@@ -2119,7 +2085,7 @@ def read_paa_cached(path):
     """Читает PAA с диск-кэшем декодированного numpy-массива."""
     key = _tex_cache_key(path)
     if key:
-        npy_path = os.path.join(_TEX_CACHE_DIR, key + '.npy')
+        npy_path = os.path.join(_TEX_CACHE_DIR, 'v3-' + key + '.npy')
         if os.path.exists(npy_path):
             try:
                 return np.load(npy_path)
@@ -2129,16 +2095,65 @@ def read_paa_cached(path):
     if key:
         try:
             os.makedirs(_TEX_CACHE_DIR, exist_ok=True)
-            np.save(npy_path, rgba)
+            with tempfile.NamedTemporaryFile(dir=_TEX_CACHE_DIR, suffix='.npy', delete=False) as output:
+                pending_path = output.name
+                try:
+                    np.save(output, rgba)
+                    output.close()
+                    os.replace(pending_path, npy_path)
+                finally:
+                    output.close()
+                    if os.path.exists(pending_path):
+                        os.unlink(pending_path)
         except Exception:
             pass
     return rgba
 
 
-def _paa_index_cache_path(scan_key):
-    os.makedirs(_IDX_CACHE_DIR, exist_ok=True)
-    return os.path.join(_IDX_CACHE_DIR,
-                        hashlib.md5(scan_key.encode('utf-8')).hexdigest() + '.json')
+@lru_cache(maxsize=16)
+def _index_model_assets(roots_and_mtimes):
+    """Index both supported asset types in one bounded walk; reuse for nearby models."""
+    textures, materials, visited = {}, {}, set()
+    for root, _ in roots_and_mtimes:
+        for directory, children, files in os.walk(root):
+            relative = os.path.relpath(directory, root)
+            if directory in visited or (relative != '.' and relative.count(os.sep) >= 3):
+                children.clear()
+                continue
+            visited.add(directory)
+            for name in files:
+                key = name.casefold()
+                if key.endswith(('.paa', '.pac', '.rvmat')):
+                    path = os.path.join(directory, name)
+                    index = materials if key.endswith('.rvmat') else textures
+                    index.setdefault(key, path)
+                    index[normalized(path)] = path
+    return textures, materials
+
+
+def _parse_attachment_mesh(path):
+    points, _, _, triangles, _, _, raw = parse_p3d(path)
+    origin = raw.get('model_origin')
+    if origin and any(origin):
+        points = np.asarray(points, dtype=np.float32) + np.asarray(origin, dtype=np.float32)
+    return points, triangles
+
+
+def _resolve_workspace_proxy(reference, workspace):
+    if workspace is not None:
+        return workspace.resolve(reference)
+    if reference_path(reference).startswith('dz/'):
+        vanilla = _vanilla_texture_workspace(os.path.join(_CACHE_DIR, 'mod-workspaces'))
+        if vanilla is not None:
+            return vanilla.resolve(reference)
+    return None
+
+
+def _surface_cache_key(materials, hint, raw):
+    surfaces = raw.get('surface_textures') or {}
+    key = (tuple(dict.fromkeys(materials)), hint)
+    return (*key, tuple(surfaces.items())) if surfaces else key
+
 
 def _cache_path(p3d_path):
     """Кэш хранится в cache/ рядом с EXE, имя = хэш абсолютного пути."""
@@ -2358,6 +2373,10 @@ def parse_p3d(path, uv_limit=1.5, edge_mult=50):
         if '--p3d-subproc' in sys.argv:
             print(f'[subproc] parse_p3d: not ODOL (header={data[:8]!r})', file=sys.stderr, flush=True)
         raise ValueError('Не ODOL формат')
+    if len(data) < 8:
+        raise ValueError('Неполный заголовок ODOL')
+    if struct.unpack_from('<I', data, 4)[0] == 56:
+        return load_odol56(path, data)
 
     pts, uvs, nrms, nf, tex_hint, face_mats, mat_list, proxies = _load_via_dll(path)
     if '--p3d-subproc' in sys.argv:
@@ -2911,6 +2930,8 @@ def _p3d_subprocess_main():
                 'face_map':       raw.get('face_map', []),
                 'mat_list':       raw.get('mat_list', []),
                 'face_mats':      raw.get('face_mats', []),
+                'exact_materials': raw.get('exact_materials', False),
+                'surface_textures': raw.get('surface_textures', {}),
                 'base_limit':     raw.get('base_limit', 1.0),
                 'best_tris':      raw.get('best_tris', []),
                 'pts_arr':        raw.get('pts_arr', []),
@@ -2983,19 +3004,6 @@ def export_obj_multi(path, pts, uvs, nrms, mat_groups, tex_pngs=None):
         f.write('\n'.join(mtl_lines))
 
 
-# ── Заглушка для прокси (бокс 8×8×8 см) ────────────────────────────────────
-_BOX_PTS = np.array([
-    [-0.04,-0.04,-0.04], [0.04,-0.04,-0.04], [0.04,0.04,-0.04], [-0.04,0.04,-0.04],
-    [-0.04,-0.04, 0.04], [0.04,-0.04, 0.04], [0.04,0.04, 0.04], [-0.04,0.04, 0.04],
-], dtype=np.float32)
-_BOX_TRIS = [
-    [0,2,1],[0,3,2],[4,5,6],[4,6,7],
-    [0,1,5],[0,5,4],[2,3,7],[2,7,6],
-    [0,4,7],[0,7,3],[1,2,6],[1,6,5],
-]
-_PLACEHOLDER_MESH = {'pts': _BOX_PTS, 'tris': _BOX_TRIS, 'placeholder': True}
-
-
 def _mat3_mul(a, b):
     """Умножение двух матриц 3×3 (column-major, 9 элементов)."""
     res = [0.0] * 9
@@ -3048,14 +3056,25 @@ class Viewport(OpenGLFrame):
         self.on_proxy_transform = None      # callback(idx) after move/rotate
         self.proxy_meshes     = {}
         self._lx = self._ly = 0; self._drag = False
+        self._shift_pan = False
+        self.scene_view = None
+        self.scene_objects = []
+        self.active_object_offset = (0, 0, 0)
+        self.movement_strength = 1.0
+        self.face_camera = None
+        self.face_points = None
+        self.face_triangles = []
+        self.selected_faces = set()
+        self.on_face_pick = None
+        self.on_proxy_begin = None
+        self.on_proxy_end = None
         self._center = (0.0, 0.0, 0.0); self._scale = 1.0
         self.prog = None; self.a_tan_loc = -1; self.ul = {}
-        self.animate = 1
+        self.animate = 16  # Draw at most once per display interval.
         # Proxy drag state
         self._proxy_key  = None             # None / 'x'/'y'/'z' — ограничитель оси
         self._proxy_drag = None             # None / 'move' / 'rotate'
         self._proxy_drag_lxy = (0, 0)
-        self._last_axis_key = None          # защита от key-repeat
         self._local_space = False           # True = локальные оси прокси
         self.on_camera_mode_change = None   # callback(bool) — зарезервировано
         self.on_axis_change = None          # callback(axis_str_or_None)
@@ -3071,9 +3090,7 @@ class Viewport(OpenGLFrame):
         # Средняя кнопка — pan (всегда доступен)
         self.bind('<Button-2>',  lambda e: self._pan_start(e))
         self.bind('<B2-Motion>', lambda e: self._pan_move(e))
-        self.bind('<Escape>', self._deselect_proxy)
         # Клавиши оси — привязываем к toplevel
-        self.bind('<Map>', self._bind_root_keys, add=True)
 
     def _compile_shader(self, src, kind):
         sh = glCreateShader(kind)
@@ -3114,6 +3131,43 @@ class Viewport(OpenGLFrame):
 
     # ── Render ──────────────────────────────────────────────────────────────
 
+    def _draw_other_scene_objects(self):
+        glDisable(GL_TEXTURE_2D)
+        glDisable(GL_LIGHTING)
+        glDisable(GL_BLEND)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glEnableClientState(GL_VERTEX_ARRAY)
+        for offset, vertices in self.scene_objects:
+            if not len(vertices):
+                continue
+            glPushMatrix()
+            glTranslatef(*offset)
+            glColor3f(.57, .63, .72)
+            glVertexPointer(3, GL_FLOAT, 0, vertices)
+            glDrawArrays(GL_TRIANGLES, 0, len(vertices))
+            glColor3f(.27, .33, .42)
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
+            glDrawArrays(GL_TRIANGLES, 0, len(vertices))
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+            glPopMatrix()
+        glDisableClientState(GL_VERTEX_ARRAY)
+
+    def _draw_face_selection(self):
+        if not self.selected_faces:
+            return
+        glDisable(GL_TEXTURE_2D)
+        glDisable(GL_LIGHTING)
+        glDisable(GL_DEPTH_TEST)
+        glColor3f(.18, .84, 1.)
+        glLineWidth(2)
+        for face in self.selected_faces:
+            glBegin(GL_LINE_LOOP)
+            for i in face:
+                glVertex3f(*self.face_points[i])
+            glEnd()
+        glLineWidth(1)
+        glEnable(GL_DEPTH_TEST)
+
     def redraw(self):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 1 or h < 1: return
@@ -3121,27 +3175,79 @@ class Viewport(OpenGLFrame):
         if hasattr(self, 'bg_color'): glClearColor(*self.bg_color, 1.0)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         glMatrixMode(GL_PROJECTION); glLoadIdentity()
-        gluPerspective(45.0, w/h, 0.001, 1000.0)
+        camera_distance = 3.5 / self.zoom
+        # The old millimetre near plane lost depth precision on nearly coincident surfaces.
+        near = min(0.15, camera_distance * 0.04)
+        gluPerspective(45.0, w/h, near, 1000.0)
         glMatrixMode(GL_MODELVIEW); glLoadIdentity()
-        gluLookAt(0, 0, 3.5/self.zoom, 0, 0, 0, 0, 1, 0)
+        gluLookAt(0, 0, camera_distance, 0, 0, 0, 0, 1, 0)
         glTranslatef(self.pan_x, self.pan_y, 0.0)
         glRotatef(self.rot_x, 1, 0, 0)
         glRotatef(self.rot_y, 0, 1, 0)
-        glScalef(self._scale, self._scale, self._scale)
-        cx, cy, cz = self._center
-        glTranslatef(-cx, -cy, -cz)
-        if not self.mesh_groups: return
+        if self.scene_view is not None:
+            center, scale, offset = self.scene_view
+        else:
+            center, scale, offset = self._center, self._scale, self.active_object_offset
+        glScalef(scale, scale, scale)
+        glTranslatef(*(-item for item in center))
+        if self.scene_view is not None:
+            self._draw_other_scene_objects()
+        if not self.mesh_groups:
+            return
         glDepthMask(GL_TRUE)
-        # v3.1.7: alpha blending перенесён per-group внутрь _draw_shader (per-material настройка)
-        glDisable(GL_BLEND)  # safety: default OFF до per-group решения в _draw_shader
-        if self.prog: self._draw_shader()
-        else:          self._draw_fixed()
-        glDisable(GL_BLEND); glDepthMask(GL_TRUE)
-        self._draw_proxies()
+        glPushMatrix()
+        glTranslatef(*offset)
+        glDisable(GL_BLEND)
+        if self.prog:
+            self._draw_shader()
+        mirror = tuple(-1.0 if getattr(self, f'_flip_{axis}_enabled', False) else 1.0
+                       for axis in 'xyz')
+        glScalef(*mirror)
+        if not self.prog:
+            self._draw_fixed()
+        if self.face_points is not None:
+            self.face_camera = (glGetDoublev(GL_MODELVIEW_MATRIX), glGetDoublev(GL_PROJECTION_MATRIX),
+                                glGetIntegerv(GL_VIEWPORT))
+        glDisable(GL_BLEND)
+        glDepthMask(GL_TRUE)
         try:
             self._draw_proxy_meshes()
-        except Exception:
-            pass
+        except Exception as exc:
+            dbg_cat("render", f"proxy draw failed: {exc}")
+        self._draw_proxies()
+        self._draw_face_selection()
+        self._draw_axis_guide()
+        glPopMatrix()
+
+    def _draw_axis_guide(self):
+        axis = self._proxy_key
+        if axis not in ('x', 'y', 'z'):
+            return
+        i = 'xyz'.index(axis)
+        point = self.proxies[self.selected_proxy] if self.show_proxies and 0 <= self.selected_proxy < len(self.proxies) else None
+        origin = np.asarray(point['pos'] if point else self._center, dtype=float)
+        direction = np.eye(3)[i]
+        if point and self._local_space and valid_transform(point):
+            direction = np.asarray(point['mat'][3*i:3*i+3], dtype=float)
+            direction /= max(float(np.linalg.norm(direction)), 1e-10)
+        if not np.isfinite(origin).all():
+            return
+        length = .65 / max(self._scale, .01)
+        color = ((1., .25, .25), (.25, 1., .35), (.28, .58, 1.))[i]
+        glDisable(GL_TEXTURE_2D)
+        glDisable(GL_LIGHTING)
+        glDisable(GL_DEPTH_TEST)
+        glLineWidth(2.)
+        glBegin(GL_LINES)
+        glColor3f(*(c * .45 for c in color))
+        glVertex3f(*(origin - length * direction))
+        glVertex3f(*origin)
+        glColor3f(*color)
+        glVertex3f(*origin)
+        glVertex3f(*(origin + length * direction))
+        glEnd()
+        glLineWidth(1.)
+        glEnable(GL_DEPTH_TEST)
 
     def _draw_shader(self):
         glUseProgram(self.prog)
@@ -3167,38 +3273,46 @@ class Viewport(OpenGLFrame):
         glEnableClientState(GL_NORMAL_ARRAY)
         glBindBuffer(GL_ARRAY_BUFFER, self.vbo_v); glVertexPointer(3, GL_FLOAT, 0, None)
         glBindBuffer(GL_ARRAY_BUFFER, self.vbo_n); glNormalPointer(GL_FLOAT, 0, None)
-        if self.vbo_uv:
+        if self.vbo_uv and getattr(self, '_has_uv', False):
             glEnableClientState(GL_TEXTURE_COORD_ARRAY)
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo_uv)
             glTexCoordPointer(2, GL_FLOAT, 0, None)
-        if self.a_tan_loc >= 0 and self.vbo_tan:
+        if self.a_tan_loc >= 0 and self.vbo_tan and getattr(self, '_has_uv', False):
             glEnableVertexAttribArray(self.a_tan_loc)
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo_tan)
             glVertexAttribPointer(self.a_tan_loc, 3, GL_FLOAT, GL_FALSE, 0, None)
-        # Рисуем каждую группу с её текстурой
-        for g in self.mesh_groups:
-            if g['tri_count'] == 0: continue
-            # v3.1.7: per-group alpha blending (включается если mat_path в _alpha_mats)
-            mat_path = g.get('mat_path', '') or ''
-            alpha_on = bool(self._alpha_mats.get(mat_path, False))
-            if alpha_on:
-                glEnable(GL_BLEND)
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-            else:
-                glDisable(GL_BLEND)
+        def draw_group(group, alpha_pass):
             if ul.get('u_has_tex', -1) >= 0:
-                glUniform1i(ul['u_has_tex'], int(g['has_tex']))
+                glUniform1i(ul['u_has_tex'], int(group['has_tex']))
             if ul.get('u_has_nrm', -1) >= 0:
-                glUniform1i(ul['u_has_nrm'], int(g['has_nrm']))
+                glUniform1i(ul['u_has_nrm'], int(group['has_nrm']))
             if ul.get('u_alpha', -1) >= 0:
-                glUniform1i(ul['u_alpha'], int(alpha_on))
+                glUniform1i(ul['u_alpha'], alpha_pass)
             glActiveTexture(GL_TEXTURE0)
-            glBindTexture(GL_TEXTURE_2D, g['tex_id'] if (g['has_tex'] and g['tex_id']) else 0)
+            glBindTexture(GL_TEXTURE_2D, group['tex_id'] if group['has_tex'] and group['tex_id'] else 0)
             glActiveTexture(GL_TEXTURE1)
-            glBindTexture(GL_TEXTURE_2D, g['nrm_id'] if (g['has_nrm'] and g['nrm_id']) else 0)
+            glBindTexture(GL_TEXTURE_2D, group['nrm_id'] if group['has_nrm'] and group['nrm_id'] else 0)
             glActiveTexture(GL_TEXTURE0)
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g['ibo'])
-            glDrawElements(GL_TRIANGLES, g['tri_count'] * 3, GL_UNSIGNED_INT, None)
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, group['ibo'])
+            glDrawElements(GL_TRIANGLES, group['tri_count'] * 3, GL_UNSIGNED_INT, None)
+
+        translucent = []
+        glDisable(GL_BLEND)
+        for group in self.mesh_groups:
+            if not group['tri_count']:
+                continue
+            uses_alpha = self._alpha_mats.get(group['mat_path'], group.get('auto_alpha', False))
+            draw_group(group, 1 if uses_alpha else 0)
+            if uses_alpha:
+                translucent.append(group)
+        if translucent:
+            glDepthMask(GL_FALSE)
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            for group in translucent:
+                draw_group(group, 2)
+            glDisable(GL_BLEND)
+        glDepthMask(GL_TRUE)
         # Очистка
         glDisableClientState(GL_VERTEX_ARRAY)
         glDisableClientState(GL_NORMAL_ARRAY)
@@ -3256,12 +3370,45 @@ class Viewport(OpenGLFrame):
 
         AXIS = 0.05
         for i, prx in enumerate(self.proxies):
+            if prx.get('hidden') or not valid_transform(prx):
+                self._proxy_screen_cache.append((-999.0, -999.0))
+                continue
             px, py, pz = prx['pos']
             m = prx['mat']
             xx, xy, xz = m[0], m[1], m[2]
             yx, yy, yz = m[3], m[4], m[5]
             zx, zy, zz = m[6], m[7], m[8]
             is_sel = (i == self.selected_proxy)
+            if is_sel or _proxy_preview_key(prx) not in self.proxy_meshes:
+                # Local XY face, with +Z as the front of the marker.
+                glPushMatrix()
+                glMultMatrixf([xx, xy, xz, 0, yx, yy, yz, 0, zx, zy, zz, 0, px, py, pz, 1])
+                d = AXIS * 0.24
+                glEnable(GL_CULL_FACE)
+                glBegin(GL_QUADS)
+                corners = ((-d, -d), (d, -d), (d, d), (-d, d))
+                glColor3f(1.0, 0.65, 0.15)
+                for x, y in corners:
+                    glVertex3f(x, y, d * 0.08)
+                glColor3f(0.32, 0.35, 0.42)
+                for x, y in reversed(corners):
+                    glVertex3f(x, y, -d * 0.08)
+                glEnd()
+                glDisable(GL_CULL_FACE)
+                glBegin(GL_LINES)
+                for axis, side, color in ((0, 1, (1, .2, .2)), (1, 0, (.2, 1, .2)),
+                                          (2, 0, (.3, .5, 1))):
+                    glColor3f(*color)
+                    tip = [0.0, 0.0, 0.0]
+                    tip[axis] = AXIS
+                    for sign in (-1, 1):
+                        tail = tip.copy()
+                        tail[axis] -= d * .8
+                        tail[side] = sign * d * .45
+                        glVertex3f(*tip)
+                        glVertex3f(*tail)
+                glEnd()
+                glPopMatrix()
             lw = 3.5 if is_sel else 2.0
             glLineWidth(lw)
             # X axis
@@ -3330,11 +3477,9 @@ class Viewport(OpenGLFrame):
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
         for i, prx in enumerate(self.proxies):
-            if prx.get('hidden', False):
+            if prx.get('hidden') or not valid_transform(prx):
                 continue
-            raw_name = prx.get('name', '')
-            key = _proxy_basename_normalize(raw_name)
-            mesh = self.proxy_meshes.get(key)
+            mesh = self.proxy_meshes.get(_proxy_preview_key(prx))
             if not mesh:
                 continue
             pos = prx['pos']
@@ -3390,10 +3535,18 @@ class Viewport(OpenGLFrame):
 
     def load_mesh(self, pts, nrms, tris, uvs=None, mat_groups=None):
         """Загрузить меш. mat_groups = [(mat_path, [tris]), ...] — группы материалов."""
+        self._tex_bound_for_idx = None
+        self._has_uv = uvs is not None and len(uvs) == len(pts) and bool(len(pts))
         if not bool(glGenBuffers):
             # GL контекст ещё не инициализирован — отложить до initgl
             self._pending_mesh = (pts, nrms, tris, uvs, mat_groups)
             return
+        if self.mesh_groups:
+            glDeleteBuffers(len(self.mesh_groups), [group['ibo'] for group in self.mesh_groups])
+            ids = {group[key] for group in self.mesh_groups for key in ('tex_id', 'nrm_id') if group[key]}
+            if ids:
+                glDeleteTextures(list(ids))
+            self.mesh_groups = []
         # v3.1.6: при пустых данных — очистить viewport и не вычислять bbox
         if len(pts) == 0:
             self._center = (0.0, 0.0, 0.0)
@@ -3402,7 +3555,7 @@ class Viewport(OpenGLFrame):
             self.proxies = []
             self.proxy_meshes = {}
             try:
-                self.tkExpose()  # request redraw to clear
+                self.tkExpose(None)  # request redraw to clear
             except Exception: pass
             _dbg('load_mesh: empty pts, viewport cleared')
             return
@@ -3419,7 +3572,7 @@ class Viewport(OpenGLFrame):
         glBindBuffer(GL_ARRAY_BUFFER, self.vbo_n)
         glBufferData(GL_ARRAY_BUFFER, na.nbytes, na, GL_STATIC_DRAW)
 
-        if uvs is not None:
+        if self._has_uv:
             ua = np.array([(u, v) for u, v in uvs], dtype=np.float32)
             if self.vbo_uv is None: self.vbo_uv = glGenBuffers(1)
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo_uv)
@@ -3428,12 +3581,6 @@ class Viewport(OpenGLFrame):
             if self.vbo_tan is None: self.vbo_tan = glGenBuffers(1)
             glBindBuffer(GL_ARRAY_BUFFER, self.vbo_tan)
             glBufferData(GL_ARRAY_BUFFER, tan.nbytes, tan, GL_STATIC_DRAW)
-
-        # Освободить старые IBO / текстуры групп
-        for g in self.mesh_groups:
-            try: glDeleteBuffers(1, [g['ibo']])
-            except: pass
-        self.mesh_groups = []
 
         # Создать IBO для каждой группы
         groups_data = mat_groups if mat_groups else [('', tris)]
@@ -3502,31 +3649,6 @@ class Viewport(OpenGLFrame):
     def clear_normal(self):
         for g in self.mesh_groups: g['has_nrm'] = False
 
-    # ── Keyboard axis + camera mode ─────────────────────────────────────────
-    def _bind_root_keys(self, e=None):
-        top = self.winfo_toplevel()
-        # X/Y/Z обрабатываются через P3DViewer.root binding с keycode (layout-independent)
-        top.bind('<Escape>', self._deselect_proxy)
-
-    def _key_press(self, e):
-        """X/Y/Z — опциональный ограничитель оси при перемещении proxy."""
-        key = e.keysym.lower()
-        if key not in ('x', 'y', 'z'):
-            return
-        if key == self._last_axis_key:
-            return                          # key-repeat — игнорировать
-        self._last_axis_key = key
-        if self._proxy_key == key:
-            self._proxy_key = None          # повторное нажатие = отключить
-        else:
-            self._proxy_key = key           # новая ось = включить
-        _dbg(f'axis key: {key} → proxy_key={self._proxy_key}')
-        if self.on_axis_change:
-            self.on_axis_change(self._proxy_key)
-
-    def _key_release(self, e):
-        self._last_axis_key = None
-
     def _deselect_proxy(self, e=None):
         self.selected_proxy = -1
         self._proxy_key  = None
@@ -3539,6 +3661,17 @@ class Viewport(OpenGLFrame):
     # ── LMB: proxy выбран → двигать; иначе → вращать камеру ────────────────
     def _drag_start(self, e):
         self.focus_set()
+        if e.state & 0x0004 and self.on_face_pick and self.face_camera and self.face_points is not None:
+            model, projection, viewport = self.face_camera
+            y = viewport[3] - e.y
+            start = gluUnProject(e.x, y, 0., model, projection, viewport)
+            end = gluUnProject(e.x, y, 1., model, projection, viewport)
+            self.on_face_pick(pick_triangle(start, end, self.face_points, self.face_triangles))
+            return
+        self._shift_pan = bool(e.state & 0x0001)  # Tk ShiftMask
+        if self._shift_pan:
+            self._pan_start(e)
+            return
         if self.show_proxies:
             # Найти ближайший proxy к месту клика
             try:
@@ -3562,6 +3695,8 @@ class Viewport(OpenGLFrame):
             # Proxy выбран → начать перемещение (ось активна или свободное XZ)
             if self.selected_proxy >= 0:
                 if not self.proxies[self.selected_proxy].get('locked', False):
+                    if self.on_proxy_begin:
+                        self.on_proxy_begin(self.selected_proxy)
                     self._proxy_drag = 'move'
                     self._proxy_drag_lxy = (e.x, e.y)
                     _dbg(f'proxy drag START: sel={self.selected_proxy} ax={self._proxy_key}')
@@ -3570,6 +3705,9 @@ class Viewport(OpenGLFrame):
         self._drag = True; self._lx = e.x; self._ly = e.y
 
     def _drag_move(self, e):
+        if self._shift_pan:
+            self._pan_move(e)
+            return
         if self._proxy_drag == 'move':
             self._proxy_move_drag(e)
             return
@@ -3579,6 +3717,9 @@ class Viewport(OpenGLFrame):
         self._lx, self._ly = e.x, e.y
 
     def _drag_end(self, e):
+        if self._proxy_drag == 'move' and getattr(self, 'on_proxy_end', None):
+            self.on_proxy_end()
+        self._shift_pan = False
         self._drag = False
         self._proxy_drag = None
 
@@ -3590,7 +3731,7 @@ class Viewport(OpenGLFrame):
         dx_px = e.x - lx
         dy_px = -(e.y - ly)
         self._proxy_drag_lxy = (e.x, e.y)
-        sens = 0.005 / (self._scale * max(self.zoom, 0.05))
+        sens = 0.005 * self.movement_strength / (self._scale * max(self.zoom, 0.05))
         dx = dx_px * sens
         dy = dy_px * sens
         prx = self.proxies[self.selected_proxy]
@@ -3624,7 +3765,6 @@ class Viewport(OpenGLFrame):
                 pos[0] += dx                # свободно: X и Z мировые
                 pos[2] -= dy
         prx['pos'] = pos
-        _dbg(f'proxy moved: ax={ax} dx={dx:.4f} pos={pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f}')
         if self.on_proxy_transform:
             self.on_proxy_transform(self.selected_proxy)
 
@@ -3634,6 +3774,8 @@ class Viewport(OpenGLFrame):
         if self.selected_proxy >= 0 and self.show_proxies:
             if self.proxies[self.selected_proxy].get('locked', False):
                 return
+            if self.on_proxy_begin:
+                self.on_proxy_begin(self.selected_proxy)
             self._proxy_drag = 'rotate'
             self._proxy_drag_lxy = (e.x, e.y)
 
@@ -3654,10 +3796,18 @@ class Viewport(OpenGLFrame):
 
     def _rmb_end(self, e):
         if self._proxy_drag == 'rotate':
+            if self.on_proxy_end:
+                self.on_proxy_end()
             self._proxy_drag = None
 
     # ── Прочие ──────────────────────────────────────────────────────────────
     def _wheel(self, e):
+        if e.state & 0x0001:
+            self.movement_strength = max(.0625, min(16., self.movement_strength * (1.25 if e.delta > 0 else .8)))
+            callback = getattr(self, 'on_movement_strength', None)
+            if callback:
+                callback(self.movement_strength)
+            return 'break'
         self.zoom = max(0.05, min(self.zoom * (1.1 if e.delta > 0 else 0.9), 20.0))
 
     def _pan_start(self, e):
@@ -3667,13 +3817,13 @@ class Viewport(OpenGLFrame):
     def _pan_move(self, e):
         if not hasattr(self, '_pan_last_x'):
             return
-        dx = (e.x - self._pan_last_x) * 0.005
-        dy = (e.y - self._pan_last_y) * 0.005
+        speed = .005 * getattr(self, 'movement_strength', 1.)
+        dx = (e.x - self._pan_last_x) * speed
+        dy = (e.y - self._pan_last_y) * speed
         self._pan_last_x = e.x
         self._pan_last_y = e.y
         self.pan_x += dx
         self.pan_y -= dy
-        self.redraw()
 
 
 def _show_splash(root):
@@ -3775,7 +3925,11 @@ class App:
     def __init__(self, root):
         self.root = root
         _make_app_icon(root)
-        self.theme = _load_theme()
+        self._app_settings = _load_app_settings()
+        self._hub_palette = {}
+        self._hub_signature = None
+        self._hub_active = False
+        self.theme = self._effective_theme()
         self.root.title(f'P3D Viewer {VERSION}')
         self.root.geometry('1600x900')
         # v2.9: минимальный размер чтобы UI не схлопывался
@@ -3835,9 +3989,10 @@ class App:
         self._load_procs    = {}    # {idx: subprocess.Popen} — живые воркеры
         self._load_poll_after = None  # after-id для опроса завершения
         self._load_results  = {}    # {idx: dict} — результаты, ожидающие применения
-        self._app_settings   = _load_app_settings()
         self._build_ui()
         self._apply_saved_settings()
+        self._refresh_appearance()
+        self.root.after(2000, self._watch_hub_appearance)
         self._poll_dbg_queue()
         self.root.protocol('WM_DELETE_WINDOW', self._on_close)
 
@@ -3883,6 +4038,10 @@ class App:
     def _switch_icon_panel(self, key):
         """Переключает активную иконку и показывает соответствующую панель."""
         T = self._T()
+        if not self._sidebar_visible:
+            self._toggle_sidebar()
+            if self._active_icon[0] == key:
+                return
         prev = self._active_icon[0]
 
         # Скрываем предыдущую панель
@@ -3893,13 +4052,6 @@ class App:
                 self._icon_btns[prev].config(fg=T['fg_muted'], bg=T['bg_main'])
             if prev in self._icon_btn_outers:
                 self._icon_btn_outers[prev].config(bg=T['bg_main'])
-
-        # v0.1.18: "Выключено" должно быть только в модуле "Моды".
-        # Если предыдущая вкладка была mods, но мы переключаемся на другую — скрыть _disabled_frame из PanedWindow
-        if prev == 'mods' and key != 'mods' and hasattr(self, '_side_paned'):
-            try:
-                self._side_paned.forget(self._disabled_frame)
-            except Exception: pass
 
         # Второй клик на ту же иконку — сворачиваем
         if prev == key:
@@ -3915,13 +4067,10 @@ class App:
         if key in self._icon_panels:
             # v2.9: адаптивный layout — панель растягивается во все стороны
             self._icon_panels[key].pack(fill=tk.BOTH, expand=True)
-            # v0.1.18: при возврате на mods — снова показать _disabled_frame в PanedWindow
-            if key == 'mods' and hasattr(self, '_side_paned') and hasattr(self, '_disabled_frame'):
-                try:
-                    panes = self._side_paned.panes()
-                    if self._disabled_frame not in panes:
-                        self._side_paned.add(self._disabled_frame, minsize=80, stretch='always')
-                except Exception: pass
+            if key == 'mats' and getattr(self, '_mat_panel_dirty', False):
+                self._update_mat_panel()
+            elif key == 'proxy' and getattr(self, '_proxy_panel_dirty', False):
+                self._update_proxy_list()
         try:
             self._side_canvas.yview_moveto(0)
         except Exception:
@@ -3960,47 +4109,24 @@ class App:
 
         self._sidebar_visible = True
 
-        def _toggle_sidebar():
-            # v0.1.4: скрывает side_outer (только моды), icon_strip в _main_frame остаётся
-            if self._sidebar_visible:
-                side_outer.pack_forget()
-                self._sidebar_visible = False
-                toggle_btn.config(text='▶ Моды')
-            else:
-                side_outer.pack(side=tk.LEFT, fill=tk.Y, before=self._vp_frame)
-                self._sidebar_visible = True
-                toggle_btn.config(text='◀ Моды')
-
-        def _toggle_sidebar():
-            # v0.1.4: скрывает side_outer (только моды), icon_strip в _main_frame остаётся
-            if self._sidebar_visible:
-                side_outer.pack_forget()
-                self._sidebar_visible = False
-                toggle_btn.config(text='▶')
-            else:
-                side_outer.pack(side=tk.LEFT, fill=tk.Y, before=self._vp_frame)
-                self._sidebar_visible = True
-                toggle_btn.config(text='◀')
-
-        toggle_btn = tk.Button(toolbar_frame, text='◀', relief='flat',
-                               bg=T['bg_main'], fg=T['fg_label'],
-                               font=(T['font_fam'], T['font_sz'] - 1),
-                               padx=6, pady=0, bd=0,
-                               command=_toggle_sidebar)
-        toggle_btn.pack(side=tk.LEFT, padx=(6, 0), pady=0)
-        self._tw_buttons.append((toggle_btn, 'normal'))
-        self._toggle_btn = toggle_btn
-
-        # v0.1.2: toggle для right_panel (Загружено) — справа в toolbar
+        self._mod_workspaces = {}
+        self._scene_mode = False
+        self._scene_positions = {}
+        self._scene_vectors = {}
+        self._undo_stack, self._redo_stack = [], []
+        self._toggle_btn = self._btn(toolbar_frame, '◀', self._toggle_sidebar)
+        self._toggle_btn.configure(takefocus=True, padx=6, pady=0)
+        self._toggle_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self._rp_toggle_btn = self._btn(toolbar_frame, '▶', self._toggle_right_panel)
+        self._rp_toggle_btn.configure(takefocus=True, padx=6, pady=0)
+        self._rp_toggle_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        workspace_mode = tk.StringVar(value='Стол')
+        for name in ('Стол', 'Сцена'):
+            ttk.Radiobutton(toolbar_frame, text=name, value=name, variable=workspace_mode,
+                            style='Workspace.TRadiobutton', command=lambda: self._set_scene_mode(
+                                workspace_mode.get() == 'Сцена')).pack(side=tk.LEFT, padx=(4, 0))
+        self._bind_workspace_keys()
         self._right_panel_visible = True
-        rp_toggle_btn = tk.Button(toolbar_frame, text='▶', relief='flat',
-                                  bg=T['bg_main'], fg=T['fg_label'],
-                                  font=(T['font_fam'], T['font_sz'] - 1),
-                                  padx=6, pady=0, bd=0,
-                                  command=self._toggle_right_panel)
-        rp_toggle_btn.pack(side=tk.RIGHT, padx=(0, 6), pady=0)
-        self._tw_buttons.append((rp_toggle_btn, 'normal'))
-        self._rp_toggle_btn = rp_toggle_btn
 
         # v0.1.4: icon_strip создаётся РАНЬШЕ (в _main_frame), см. выше
 
@@ -4037,8 +4163,6 @@ class App:
         self._side_paned.bind('<B1-Motion>', lambda e: self.root.after(20, _on_side_pane_configure))
 
         # bottom (выключено) — отдельная панель со своим scroll
-        self._disabled_frame = tk.Frame(self._side_paned, bg=T['bg_side'])
-        self._side_paned.add(self._disabled_frame, minsize=80, stretch='always')
 
         # v0.1.8: фиксированный footer (Загрузить+Blender) снизу
         self._footer_frame = tk.Frame(panel_outer, bg=T['bg_side'])
@@ -4185,14 +4309,14 @@ class App:
             if k not in _icon_strip_order:
                 _icon_strip_order.append(k)
         _icon_icons = {
-            'mods':     '⊞',
+            'mods':     '☰',
             'mats':     '◈',
             'textures': '▦',
             'file':     '⊡',
             'proxy':    '⊕',
         }
         _icon_names = {
-            'mods':     'Моды',
+            'mods':     'Меню',
             'mats':     'Материалы',
             'textures': 'Текстуры',
             'file':     'Файл',
@@ -4250,11 +4374,16 @@ class App:
                                     font=(T['font_fam'], T['font_sz']))
         # Не пакуем — оставляем скрытым
 
-        # ПАНЕЛЬ: Моды
-        mods_panel = _make_panel('mods')
-        # v0.1.0: _build_mods_panel отложен — вызывается ПОСЛЕ создания right_panel
-        # (см. ниже)
-
+        menu = _make_panel('mods')
+        self._lbl(menu, 'МЕНЮ')
+        for label, command in (
+            ('Открыть папку модов', self._open_mod_browser),
+            ('Грани / UV', self._open_uv_editor),
+            ('Позиция', self._edit_scene_position),
+            ('Управление', self._edit_workspace_bindings),
+            ('Настройки интерфейса', self._open_theme_editor),
+        ):
+            self._btn(menu, label, command).pack(fill=tk.X, padx=10, pady=3)
         # ПАНЕЛЬ: Материалы
         mats_panel = _make_panel('mats')
 
@@ -4343,7 +4472,7 @@ class App:
         self._err_clear_btn.pack(side=tk.LEFT, padx=(4, 0))
         self._tw_buttons.append((self._err_clear_btn, 'small'))
 
-        # Активируем вкладку "Моды" по умолчанию — с предварительной инициализацией ширины
+        # Активируем вкладку "Меню" по умолчанию — с предварительной инициализацией ширины
         def _startup():
             # Force canvas to correct width before showing panel
             try:
@@ -4353,23 +4482,6 @@ class App:
             except Exception:
                 pass
             self._switch_icon_panel('mods')
-            # v0.1.9: auto-picker если _unpacked не найдена — диалог выбора папки
-            try:
-                if not self._mods_unpacked:
-                    d = filedialog.askdirectory(
-                        title='Выберите папку с модами (содержит _unpacked или мод-папки)')
-                    if d and os.path.isdir(d):
-                        self._mods_unpacked = d
-                        self._app_settings['unpacked_dir'] = d
-                        self._save_app_settings()
-                        # перестроить mods panel с новой папкой
-                        mods_panel_local = self._icon_panels.get('mods')
-                        if mods_panel_local:
-                            for w in mods_panel_local.winfo_children():
-                                w.destroy()
-                            self._build_mods_panel(mods_panel_local)
-            except Exception as _e:
-                _dbg(f'_startup auto-picker ERROR: {_e}')
             # v3.1.9: Dev Tools — discover widgets + apply custom_labels
             try:
                 self._discover_widgets()
@@ -4394,8 +4506,8 @@ class App:
         self._loaded_outer = tk.Frame(self._right_panel, bg=T['bg_side'])
         self._loaded_outer.pack(fill=tk.BOTH, expand=True)
 
-        # v0.1.0: теперь строим mods panel — self._loaded_outer готов
-        self._build_mods_panel(mods_panel)
+        self._mods_unpacked = self._app_settings.get('unpacked_dir') or _find_unpacked_dir()
+        self._build_loaded_models_panel()
 
         if USE_GL:
             self.viewport = Viewport(self._vp_frame, width=880, height=680, takefocus=1)
@@ -4448,53 +4560,6 @@ class App:
                     self._axis_badge.place_forget()
                 self._refresh_axis_btns()
             self.viewport.on_axis_change = _on_axis
-
-            # Root-level axis key bindings через keycode — не зависят от раскладки.
-            # Keycode — физический код клавиши (X=88, Y=89, Z=90, L=76 на Windows VK).
-            _AXIS_KEYCODES = {88: 'x', 89: 'y', 90: 'z'}
-            _SPACE_KEYCODE = 76  # L — переключение Глоб/Лок пространства
-
-            def _root_axis_key(e):
-                # L — toggle local/global space
-                if e.keycode == _SPACE_KEYCODE:
-                    try:
-                        fw = self.root.focus_get()
-                        if fw and fw.winfo_class() == 'Entry':
-                            return
-                    except Exception:
-                        pass
-                    self._proxy_local_space = not getattr(self, '_proxy_local_space', False)
-                    self.viewport._local_space = self._proxy_local_space
-                    if self.viewport.on_axis_change:
-                        self.viewport.on_axis_change(self.viewport._proxy_key)
-                    return
-                key = _AXIS_KEYCODES.get(e.keycode)
-                if not key:
-                    return
-                try:
-                    fw = self.root.focus_get()
-                    if fw and fw.winfo_class() == 'Entry':
-                        return   # пользователь вводит координаты — не переключаем
-                except Exception:
-                    pass
-                vp = self.viewport
-                if key == vp._last_axis_key:
-                    return  # key-repeat guard
-                vp._last_axis_key = key
-                new_key = None if vp._proxy_key == key else key
-                vp._proxy_key = new_key
-                if vp.on_axis_change:
-                    vp.on_axis_change(new_key)
-
-            def _root_axis_key_release(e):
-                if e.keycode in _AXIS_KEYCODES:
-                    try:
-                        self.viewport._last_axis_key = None
-                    except Exception:
-                        pass
-
-            self.root.bind('<KeyPress>',   _root_axis_key,         add=True)
-            self.root.bind('<KeyRelease>', _root_axis_key_release,  add=True)
 
             # Применяем сохранённое состояние прокси
             self.viewport.show_proxies = self._app_settings.get('proxies_enabled', True)
@@ -4576,34 +4641,6 @@ class App:
             self.viewport._flip_y_enabled = bool(s.get('flip_y', False))
             self.viewport._flip_z_enabled = bool(s.get('flip_z', False))
             dbg_cat('render', f'init flip uniforms: mirror_uv={self.viewport._mirror_uv_enabled} x={self.viewport._flip_x_enabled} y={self.viewport._flip_y_enabled} z={self.viewport._flip_z_enabled}')
-
-        # Применяем сохранённые кастомные цвета
-        saved_custom = self._app_settings.get('custom_colors', {})
-        if saved_custom:
-            for k, v in saved_custom.items():
-                if k in self.theme:
-                    self.theme[k] = v
-            self._apply_theme()
-
-        # Применяем сохранённый шрифт
-        saved_font_fam = self._app_settings.get('font_fam', '')
-        saved_font_sz  = self._app_settings.get('font_sz', 0)
-        if saved_font_fam and saved_font_fam != self.theme.get('font_fam', ''):
-            self.theme['font_fam'] = saved_font_fam
-            self._apply_theme()
-        if saved_font_sz and saved_font_sz != self.theme.get('font_sz', 0):
-            self.theme['font_sz'] = saved_font_sz
-            self._apply_theme()
-
-        # Стили текста — применяем если сохранены
-        if self._app_settings.get('text_styles'):
-            self._apply_theme()
-
-        # Применяем сохранённый градиент
-        if self._app_settings.get('gradient_enabled', False):
-            color2 = self._app_settings.get('gradient_color2', self.theme.get('bg_main', '#000000'))
-            self.root.after(300, lambda: self._apply_sidebar_gradient(
-                self.theme.get('bg_side', '#000000'), color2))
 
     def _discover_widgets(self):
         """v3.1.9: walk все собранные theme widgets и зарегистрировать их в _widget_registry.
@@ -5088,10 +5125,23 @@ class App:
             'brightness':    self._bright_var.get() if hasattr(self, '_bright_var') else 1.0,
             'geometry':      self.root.geometry(),
             'sidebar_width': sidebar_w,
+            'mod_input_dir': self._app_settings.get('mod_input_dir', ''),
+            'mod_export_dir': self._app_settings.get('mod_export_dir', ''),
+            'blender_export_dir': self._app_settings.get('blender_export_dir', ''),
+            'workspace_bindings': self._app_settings.get('workspace_bindings', {}),
+            'movement_strength': self._app_settings.get('movement_strength', 1.),
+            'dayz_tools_dir': self._app_settings.get('dayz_tools_dir', ''),
         }
 
     def _on_close(self):
         """Сохраняет настройки и закрывает приложение. v2.3: корректно гасит subprocess."""
+        for name in ('_proxy_executor', '_texture_executor', '_blender_export_executor'):
+            executor = getattr(self, name, None)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
+        browser = getattr(self, '_mod_browser', None)
+        if browser is not None and browser.winfo_exists():
+            browser.close()
         # Отменяем опрос загрузок
         if self._load_poll_after is not None:
             try: self.root.after_cancel(self._load_poll_after)
@@ -5114,6 +5164,10 @@ class App:
         except Exception:
             pass
         _save_app_settings(self._app_settings)
+        global _dbg_file
+        if _dbg_file is not None:
+            _dbg_file.close()
+            _dbg_file = None
         self.root.destroy()
 
     def _toggle_log(self):
@@ -5158,10 +5212,9 @@ class App:
         """v3.0: обновляет состояние зеркала UV в viewport."""
         if hasattr(self, 'viewport') and self.viewport is not None:
             self.viewport._mirror_uv_enabled = self._mirror_uv_var.get()
-            try:
-                self.viewport.redraw()
-            except Exception:
-                pass
+            editor = getattr(self, '_uv_editor', None)
+            if editor is not None and editor.winfo_exists():
+                editor.refresh()
 
     def _refresh_flip_uniform(self, axis):
         """v3.0: mesh mirror по оси X/Y/Z."""
@@ -5169,26 +5222,42 @@ class App:
             var = getattr(self, f'_flip_{axis}_var', None)
             setattr(self.viewport, f'_flip_{axis}_enabled', var.get() if var else False)
             dbg_cat('render', f'flip_{axis} toggle → {var.get() if var else False}')
-            try:
-                self.viewport.redraw()
-            except Exception:
-                pass
 
     # ── Debug Monitor ────────────────────────────────────────────────────────
 
     def _poll_dbg_queue(self):
         """Периодически читает очередь и вставляет строки в монитор."""
+        lines = []
         try:
-            while True:
-                line = _dbg_queue.get_nowait()
-                if self._dbg_win and self._dbg_win.winfo_exists():
-                    self._dbg_txt.configure(state='normal')
-                    self._dbg_txt.insert(tk.END, line + '\n')
-                    self._dbg_txt.see(tk.END)
-                    self._dbg_txt.configure(state='disabled')
+            for _ in range(250):
+                lines.append(_dbg_queue.get_nowait())
         except queue.Empty:
             pass
+        if lines and self._dbg_win and self._dbg_win.winfo_exists():
+            self._dbg_txt.configure(state='normal')
+            self._dbg_txt.insert(tk.END, '\n'.join(lines) + '\n')
+            self._dbg_txt.see(tk.END)
+            self._dbg_txt.configure(state='disabled')
         self.root.after(100, self._poll_dbg_queue)
+
+    def _open_mod_browser(self):
+        browser = getattr(self, '_mod_browser', None)
+        if browser is not None and browser.winfo_exists():
+            browser.lift()
+            return
+        cache = os.path.join(_CACHE_DIR, 'mod-workspaces')
+        self._mod_browser = ModBrowser(self, cache, _save_app_settings)
+        self._mod_browser.configure(bg=self.theme['bg_main'])
+        self._apply_palette_recursive(self._mod_browser)
+        self._mod_browser.open_saved_folder()
+
+    def _toggle_sidebar(self):
+        if self._sidebar_visible:
+            self._side_outer.pack_forget()
+        else:
+            self._side_outer.pack(side=tk.LEFT, fill=tk.Y, before=self._vp_frame)
+        self._sidebar_visible = not self._sidebar_visible
+        self._toggle_btn.config(text='◀' if self._sidebar_visible else '▶')
 
     def _toggle_right_panel(self):
         """v0.1.2: показать/скрыть right_panel (Загружено)."""
@@ -5407,30 +5476,37 @@ class App:
         T = self._T()
         self._sep(f); self._lbl(f, 'УПРАВЛЕНИЕ МАТЕРИАЛАМИ')
         # v3.2.0: scrollable mat_panel — Canvas + inner Frame
-        # Canvas с visible border + NO scrollbar widget
         self._mat_canvas = tk.Canvas(f, bg=T['bg_side'],
                                      highlightthickness=1,
                                      highlightbackground=T['bg_sep'],
                                      bd=0)
-        self._mat_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        scrollbar = ttk.Scrollbar(f, orient=tk.VERTICAL, command=self._mat_canvas.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._mat_canvas.configure(yscrollcommand=scrollbar.set)
+        self._mat_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self._mat_panel = tk.Frame(self._mat_canvas, bg=T['bg_side'])
         self._mat_window = self._mat_canvas.create_window((0, 0), window=self._mat_panel, anchor='nw')
-        # Auto-resize inner frame на ширину canvas (widgets fill=X растягиваются)
-        def _on_canvas_configure(e):
-            self._mat_canvas.itemconfig(self._mat_window, width=e.width)
-        self._mat_canvas.bind('<Configure>', _on_canvas_configure)
-        # Auto-update scrollregion
-        self._mat_panel.bind('<Configure>', lambda e: self._mat_canvas.config(
-            scrollregion=self._mat_canvas.bbox('all')))
-        # Mousewheel binding
-        def _mat_scroll(e):
-            self._mat_canvas.yview_scroll(int(-1*(e.delta/120)), 'units')
+        def update_material_scroll(_event=None):
+            canvas = self._mat_canvas
+            width = max(canvas.winfo_width() - 2, 1)
+            canvas.itemconfigure(self._mat_window, width=width)
+            height = max(canvas.winfo_height() - 2, self._mat_panel.winfo_reqheight(), 1)
+            canvas.configure(scrollregion=(0, 0, width, height))
+
+        self._mat_canvas.bind('<Configure>', update_material_scroll)
+        self._mat_panel.bind('<Configure>', update_material_scroll)
+
+        def _mat_scroll(event):
+            if event.delta:
+                steps = max(1, abs(event.delta) // 120)
+                self._mat_canvas.yview_scroll(-steps if event.delta > 0 else steps, 'units')
             return 'break'
         def _bind_mat_wheel(widget):
-            widget.bind('<MouseWheel>', _mat_scroll, add='+')
+            widget.bind('<MouseWheel>', _mat_scroll)
             for child in widget.winfo_children():
                 _bind_mat_wheel(child)
-        self._mat_canvas.bind('<MouseWheel>', _mat_scroll, add='+')
+        self._mat_canvas.bind('<MouseWheel>', _mat_scroll)
+        scrollbar.bind('<MouseWheel>', _mat_scroll)
         _bind_mat_wheel(self._mat_panel)
         self._mat_bind_wheel = _bind_mat_wheel
         self._tw_frames.append((self._mat_panel, 'bg_side'))
@@ -5483,8 +5559,6 @@ class App:
             })
             if USE_GL and hasattr(self, 'viewport'):
                 self.viewport.proxies = proxies
-                key = f'new_proxy_{new_idx}.p3d'
-                self.viewport.proxy_meshes[key] = _PLACEHOLDER_MESH
             self._update_proxy_list()
             self._show_proxy_edit(new_idx)
             if USE_GL and hasattr(self, 'viewport'):
@@ -5513,14 +5587,7 @@ class App:
             )
             if not path:
                 return
-            import shutil as _sh
             bname = os.path.basename(path).lower()
-            os.makedirs(PROXIES_DIR, exist_ok=True)
-            dest = os.path.join(PROXIES_DIR, bname)
-            try:
-                _sh.copy2(path, dest)
-            except Exception as _ce:
-                _dbg(f'custom proxy copy error: {_ce}')
             proxies = (self._raw_model or {}).get('proxies', [])
             new_idx = len(proxies)
             # Имя без instance suffix (он будет .001 по умолчанию)
@@ -5530,6 +5597,7 @@ class App:
                 'pos': [0.0, 0.0, 0.0],
                 'mat': [1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0],
                 'idx': new_idx,
+                '_preview_import': path,
             })
             if USE_GL and hasattr(self, 'viewport'):
                 self.viewport.proxies = proxies
@@ -5560,10 +5628,29 @@ class App:
                  font=(T['font_fam'], T['font_sz'] - 2),
                  justify=tk.LEFT, anchor='w').pack(anchor='w', padx=10, pady=(0, 4))
 
-        # Proxy list frame
-        self._proxy_list_frame = tk.Frame(f, bg=T['bg_side'])
-        self._proxy_list_frame.pack(fill=tk.X, padx=10, pady=(4, 0))
+        list_panel = tk.Frame(f, bg=T['bg_side'])
+        list_panel.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 0))
+        self._tw_frames.append((list_panel, 'bg_side'))
+        self._proxy_list_canvas = canvas = tk.Canvas(
+            list_panel, bg=T['bg_side'], highlightthickness=0, height=28, yscrollincrement=24)
+        self._tw_frames.append((canvas, 'bg_side'))
+        scrollbar = ttk.Scrollbar(list_panel, orient=tk.VERTICAL, command=canvas.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._proxy_list_frame = tk.Frame(canvas, bg=T['bg_side'])
         self._tw_frames.append((self._proxy_list_frame, 'bg_side'))
+        content = canvas.create_window((0, 0), anchor='nw', window=self._proxy_list_frame)
+
+        def resize_proxy_list(event):
+            canvas.configure(scrollregion=(0, 0, event.width, event.height))
+        self._proxy_list_frame.bind('<Configure>', resize_proxy_list)
+        def resize_proxy_canvas(event):
+            canvas.itemconfigure(content, width=event.width)
+            canvas.after_idle(self._reveal_proxy_row, getattr(self, '_selected_proxy_idx', -1))
+        canvas.bind('<Configure>', resize_proxy_canvas)
+        for widget in (canvas, scrollbar, self._proxy_list_frame):
+            widget.bind('<MouseWheel>', self._scroll_proxy_list)
 
         # Edit frame (hidden until proxy selected)
         self._proxy_edit_frame = tk.Frame(f, bg=T['bg_widget'],
@@ -5732,26 +5819,46 @@ class App:
         except Exception:
             pass
 
+    def _clear_section_widgets(self, container):
+        children = container.winfo_children()
+        stack, removed = list(children), set()
+        while stack:
+            item = stack.pop()
+            removed.add(item)
+            stack.extend(item.winfo_children())
+        for name in ('_tw_frames', '_tw_labels', '_tw_buttons', '_tw_scales'):
+            widgets = getattr(self, name, [])
+            widgets[:] = (record for record in widgets
+                          if (record[0] if isinstance(record, tuple) else record) not in removed)
+        for child in children:
+            child.destroy()
+
     def _update_proxy_list(self):
-        """Rebuild proxy list buttons in sidebar."""
-        if not hasattr(self, '_proxy_list_frame'):
+        """Refresh the sidebar when it is visible."""
+        self._proxy_panel_dirty = True
+        if not hasattr(self, '_proxy_list_frame') or self._active_icon[0] != 'proxy':
             return
+        self._proxy_panel_dirty = False
         T = self._T()
-        for w in self._proxy_list_frame.winfo_children():
-            try: w.destroy()
-            except Exception: pass
-        self._proxy_row_btns = []
         proxies = (self._raw_model or {}).get('proxies', [])
+        if proxies is not getattr(self, '_listed_proxies', None):
+            self._proxy_list_canvas.yview_moveto(0)
+            self._listed_proxies = proxies
+        self._clear_section_widgets(self._proxy_list_frame)
+        self._proxy_row_btns = []
+        self._proxy_rows = []
         if not proxies:
             lbl = tk.Label(self._proxy_list_frame, text='Нет проксей',
                            bg=T['bg_side'], fg=T['fg_label'],
                            font=(T['font_fam'], T['font_sz'] - 1))
             lbl.pack(anchor='w', pady=2)
+            lbl.bind('<MouseWheel>', self._scroll_proxy_list)
             if hasattr(self, '_proxy_edit_frame'):
                 self._proxy_edit_frame.pack_forget()
             return
         _acc = T.get('accent', T.get('btn_fg', '#89b4fa'))
         for i, prx in enumerate(proxies):
+            self._proxy_rows.append(None)
             try:
                 slot_name = prx.get('slot_name', '')
                 if slot_name:
@@ -5760,6 +5867,7 @@ class App:
                     disp = _proxy_basename_normalize(prx.get('name', f'proxy_{i}')).replace('.p3d', '')
                 row = tk.Frame(self._proxy_list_frame, bg=T['bg_side'])
                 row.pack(fill=tk.X, pady=2)
+                self._proxy_rows[i] = row
                 _hidden = prx.get('hidden', False)
                 def _make_eye_cb(ii=i):
                     def _cb():
@@ -5797,9 +5905,31 @@ class App:
                 self._btn(row, disp,
                           lambda ii=i: self._select_proxy_from_sidebar(ii)
                           ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+                for widget in (row, *row.winfo_children()):
+                    widget.bind('<MouseWheel>', self._scroll_proxy_list)
             except Exception as _row_e:
                 _dbg(f'proxy list row {i} error: {_row_e}')
                 self._proxy_row_btns.append((None, None))
+
+    def _scroll_proxy_list(self, event):
+        if event.delta:
+            steps = max(1, abs(event.delta) // 120)
+            self._proxy_list_canvas.yview_scroll(-steps if event.delta > 0 else steps, 'units')
+        return 'break'
+
+    def _reveal_proxy_row(self, idx):
+        rows = getattr(self, '_proxy_rows', ())
+        if self._active_icon[0] != 'proxy' or not 0 <= idx < len(rows) or rows[idx] is None:
+            return
+        row = rows[idx]
+        canvas = self._proxy_list_canvas
+        height = self._proxy_list_frame.winfo_height()
+        top, bottom = row.winfo_y(), row.winfo_y() + row.winfo_height()
+        first, last = canvas.yview()
+        if top < first * height:
+            canvas.yview_moveto(max(0, top - 24) / height)
+        elif bottom > last * height:
+            canvas.yview_moveto(max(0, bottom - canvas.winfo_height() + 24) / height)
 
     def _select_proxy_from_sidebar(self, idx):
         """Select proxy by clicking its button in sidebar."""
@@ -5906,61 +6036,102 @@ class App:
 
         return augmented
 
-    def _auto_copy_proxies(self, proxies, on_done=None):
-        """Find and copy proxy .p3d files to local proxies/ folder in background."""
-        def _call_done():
-            if on_done:
-                try: self.root.after(0, on_done)
-                except Exception: pass
-        if not proxies:
-            _call_done(); return
-        unpacked = _find_unpacked_dir()
-        if not unpacked:
-            _dbg('_auto_copy_proxies: unpacked dir not found — skip copy')
-            _call_done(); return
-        def _worker():
-            for prx in proxies:
-                name = prx.get('name', '')
-                if not name:
-                    continue
-                src = _find_proxy_file(name, unpacked)
-                if src:
-                    dest = _copy_proxy_to_local(src, PROXIES_DIR)
-                    _dbg(f'proxy copied: {os.path.basename(dest)}')
-                else:
-                    _dbg(f'proxy NOT FOUND: {name}')
-            _call_done()
-        import threading as _th2
-        _th2.Thread(target=_worker, daemon=True).start()
-
     def _load_proxy_meshes_to_viewport(self, proxies):
-        """Load proxy .p3d files from proxies/ dir into viewport for rendering."""
+        """Decode attachments on one worker and apply completed previews on the UI thread."""
         if not USE_GL or not hasattr(self, 'viewport'):
             return
+        library = ProxyLibrary(PROXIES_DIR)
+        parent_path = getattr(self, '_current_p3d_path', '')
+        workspace = getattr(self, '_mod_workspaces', {}).get(parent_path)
+        unpacked = getattr(self, '_mods_unpacked', None)
+        if not unpacked:
+            folder = os.path.dirname(parent_path)
+            while folder and folder != os.path.dirname(folder):
+                if os.path.basename(folder).casefold() == '_unpacked':
+                    unpacked = folder
+                    break
+                folder = os.path.dirname(folder)
+
+        previous = getattr(self, '_proxy_preview_jobs', [])
+        for future, *_ in previous:
+            future.cancel()
+        self._proxy_preview_jobs = jobs = []
         if not proxies:
             return
-        def _worker():
-            loaded = {}
-            for prx in proxies:
-                raw_name = prx.get('name', '')
-                basename = _proxy_basename_normalize(raw_name)
-                if basename in loaded:
+        if not hasattr(self, '_proxy_executor'):
+            self._proxy_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='proxy')
+        requested = set()
+
+        def resolve(reference):
+            path = reference_path(reference)
+            if found := _resolve_workspace_proxy(reference, workspace):
+                return found
+            for folder in (unpacked, _find_unpacked_dir()):
+                if found := _find_proxy_file(reference, folder, exact='/' in path):
+                    return found
+            basename = path.rsplit('/', 1)[-1]
+            known = {
+                'dz/gear/consumables/chemlight.p3d',
+                'dz/gear/radio/walkietalkie.p3d',
+                'dz/characters/backpacks/proxy/backpack_1.p3d',
+            }
+            if path in known or path.startswith('custom/') or '/' not in path:
+                for local_root in (PROXIES_DIR, os.path.join(SCRIPT_DIR, 'proxies')):
+                    legacy = os.path.join(local_root, basename)
+                    if os.path.isfile(legacy):
+                        return legacy
+            return None
+
+        def load(reference, variant, source):
+            if source:
+                variant = library.import_variant(reference, source)
+            return variant, library.load(reference, variant, resolve, _parse_attachment_mesh)
+
+        for proxy in proxies:
+            reference = proxy.get('name', '')
+            key = _proxy_preview_key(proxy)
+            source = proxy.get('_preview_import')
+            if not key[0] or (key[1] == '' and not source):
+                continue
+            if not source and (key in self.viewport.proxy_meshes or key in requested):
+                continue
+            requested.add(key)
+            future = self._proxy_executor.submit(load, reference, key[1], source)
+            jobs.append((future, key, proxy, source))
+
+        def apply_finished():
+            if self._proxy_preview_jobs is not jobs or self.viewport.proxies is not proxies:
+                return
+            changed = False
+            for job in jobs[:]:
+                future, key, proxy, source = job
+                if not future.done():
                     continue
-                local_path = os.path.join(PROXIES_DIR, basename)
-                if os.path.isfile(local_path):
-                    try:
-                        pts, uvs, nrms, all_tris, tex_hint, mat_groups, _raw = parse_p3d(local_path)
-                        pts_arr = np.array(pts, dtype=np.float32)
-                        loaded[basename] = {'pts': pts_arr, 'tris': all_tris}
-                        _dbg(f'proxy mesh loaded: {basename} ({len(pts)} verts, {len(all_tris)} tris)')
-                    except Exception as ex:
-                        _dbg(f'proxy mesh load error {basename}: {ex}')
-                else:
-                    _dbg(f'proxy file not found (skipped): {local_path}')
-            if hasattr(self, 'viewport'):
-                self.viewport.proxy_meshes = loaded
-        import threading as _th3
-        _th3.Thread(target=_worker, daemon=True).start()
+                jobs.remove(job)
+                try:
+                    variant, mesh = future.result()
+                except Exception as exc:
+                    if source and proxy.get('_preview_import') == source:
+                        proxy.pop('_preview_import')
+                    _dbg(f'proxy mesh load error {key[0]}: {exc}')
+                    continue
+                if source and proxy.get('_preview_import') == source:
+                    proxy.pop('_preview_import')
+                    if any(p is proxy for p in proxies) and _proxy_preview_key(proxy) == key:
+                        proxy['_preview_variant'] = variant
+                if mesh is not None:
+                    self.viewport.proxy_meshes[key[0], variant] = mesh
+                    changed = True
+            if changed:
+                self.viewport.tkExpose(None)
+                idx = getattr(self, '_selected_proxy_idx', -1)
+                if 0 <= idx < len(proxies):
+                    self._refresh_model_switcher(idx)
+            if jobs:
+                self.root.after(30, apply_finished)
+
+        if jobs:
+            self.root.after(0, apply_finished)
 
     def _refresh_axis_btns(self):
         """Update visual state of axis constraint buttons."""
@@ -5979,37 +6150,37 @@ class App:
         # Free (XZ) button — highlight when no axis locked
         if hasattr(self, '_proxy_axis_btn_free'):
             if ax is None:
-                self._proxy_axis_btn_free.config(bg=T['accent'], fg='#ffffff')
+                self._proxy_axis_btn_free.config(bg=T['accent_bg'], fg=T['accent_fg'])
             else:
                 self._proxy_axis_btn_free.config(bg=T['bg_main'], fg=T['fg_text'])
         # Local/Global space toggle button
         if hasattr(self, '_proxy_space_btn'):
-            _acc = T.get('accent', T.get('btn_fg', '#89b4fa'))
             is_local = getattr(self, '_proxy_local_space', False)
             if is_local:
                 self._proxy_space_btn.config(
-                    text='Лок.', fg='#ffffff',
-                    bg=_acc)
+                    text='Лок.', fg=T['accent_fg'],
+                    bg=T['accent_bg'])
             else:
                 self._proxy_space_btn.config(
                     text='Глоб', fg=T['fg_muted'],
                     bg=T['bg_main'])
 
     def _on_proxy_transform_live(self, idx):
-        """Called after every proxy move/rotate — updates edit panel + axis badge."""
-        self._show_proxy_edit(idx)
-        # Обновить axis badge с текущей координатой
-        try:
-            if hasattr(self, '_axis_badge') and USE_GL and hasattr(self, 'viewport'):
-                ax = self.viewport._proxy_key
-                if ax:
-                    proxies = (self._raw_model or {}).get('proxies', [])
-                    if idx >= 0 and idx < len(proxies):
-                        pos = proxies[idx].get('pos', [0.0, 0.0, 0.0])
-                        coord = pos[0] if ax == 'x' else pos[1] if ax == 'y' else pos[2]
-                        self._axis_badge.config(text=f'  Ось: {ax.upper()}  {coord:.3f}  ')
-        except Exception:
-            pass
+        """Update only the values that change during a pointer drag."""
+        proxies = (self._raw_model or {}).get('proxies', [])
+        if not 0 <= idx < len(proxies):
+            return
+        pos = proxies[idx]['pos']
+        if idx == getattr(self, '_selected_proxy_idx', -1) and hasattr(self, '_proxy_xyz_vars'):
+            for axis, value in zip('XYZ', pos):
+                variable = self._proxy_xyz_vars[axis]
+                value = f'{value:.6f}'
+                if variable.get() != value:
+                    variable.set(value)
+        if hasattr(self, '_axis_badge') and USE_GL and hasattr(self, 'viewport'):
+            ax = self.viewport._proxy_key
+            if ax in ('x', 'y', 'z'):
+                self._axis_badge.config(text=f'  Ось: {ax.upper()}  {pos["xyz".index(ax)]:.3f}  ')
 
     def _show_proxy_edit(self, idx):
         """Show/update proxy edit panel for given index."""
@@ -6019,6 +6190,7 @@ class App:
             proxies = (self._raw_model or {}).get('proxies', [])
             if idx < 0 or idx >= len(proxies):
                 self._proxy_edit_frame.pack_forget()
+                self._selected_proxy_idx = -1
                 return
             prx = proxies[idx]
             raw_name = prx.get('name', f'proxy_{idx}')
@@ -6031,6 +6203,7 @@ class App:
                 self._proxy_xyz_vars[axis].set(f'{pos[j]:.6f}')
             self._proxy_edit_frame.pack(fill=tk.X, padx=10, pady=(6, 4))
             self._selected_proxy_idx = idx
+            self.root.after_idle(self._reveal_proxy_row, idx)
             # Dim inputs when locked
             T = self._T()
             _is_locked = prx.get('locked', False)
@@ -6069,55 +6242,37 @@ class App:
         if idx < 0 or idx >= len(proxies):
             return
         T = self._T()
-        # List .p3d files in proxies/
-        available = []
-        if os.path.isdir(PROXIES_DIR):
-            available = sorted(
-                f for f in os.listdir(PROXIES_DIR)
-                if f.lower().endswith('.p3d')
-            )
-        if not available:
-            return
         prx = proxies[idx]
-        current_bn = prx.get('model_bn') or _proxy_basename_normalize(prx.get('name', ''))
+        reference = prx.get('name', '')
+        library = ProxyLibrary(PROXIES_DIR)
+        available = library.variants(reference)
+        choices = {'Из ссылки P3D': None, 'Маркер XYZ': '', **{name: name for name in available}}
+        current = prx.get('_preview_variant')
         sw_frame = tk.Frame(self._proxy_edit_frame, bg=T['bg_widget'])
         sw_frame.pack(fill=tk.X, padx=6, pady=(4, 2))
-        self._tw_frames.append((sw_frame, 'bg_widget'))
         self._model_sw_frame = sw_frame
-        lbl = tk.Label(sw_frame, text='Модель:', bg=T['bg_widget'],
-                       fg=T['fg_text'], font=(T['font_fam'], T['font_sz'] - 1))
-        lbl.pack(side=tk.LEFT)
-        self._tw_labels.append((lbl, 'bg_widget', 'fg_text', 'normal'))
-        import tkinter.ttk as _ttk
-        var = tk.StringVar(value=current_bn if current_bn in available else (available[0] if available else ''))
-        combo = _ttk.Combobox(sw_frame, textvariable=var, values=available,
-                              state='readonly', width=18,
-                              font=(T['font_fam'], T['font_sz'] - 1))
+        tk.Label(sw_frame, text='Модель:', bg=T['bg_widget'], fg=T['btn_fg']).pack(side=tk.LEFT)
+        label = next((name for name, value in choices.items() if value == current), 'Маркер XYZ')
+        var = tk.StringVar(value=label)
+        combo = ttk.Combobox(sw_frame, textvariable=var, values=list(choices), state='readonly', width=18)
         combo.pack(side=tk.LEFT, padx=(4, 0), fill=tk.X, expand=True)
-        def _on_model_select(event=None):
-            chosen = var.get()
-            if not chosen:
-                return
-            prxs = (self._raw_model or {}).get('proxies', [])
-            if idx >= len(prxs):
-                return
-            prxs[idx]['model_bn'] = chosen
-            # Load mesh if not yet loaded
-            if USE_GL and hasattr(self, 'viewport'):
-                if chosen not in self.viewport.proxy_meshes:
-                    local = os.path.join(PROXIES_DIR, chosen)
-                    if os.path.isfile(local):
-                        try:
-                            import numpy as _np
-                            pts, uvs, nrms, all_tris, tex_hint, mat_grp, _raw = parse_p3d(local)
-                            pts_arr = _np.array(pts, dtype=_np.float32)
-                            self.viewport.proxy_meshes[chosen] = {'pts': pts_arr, 'tris': all_tris}
-                        except Exception as _me:
-                            _dbg(f'model switch load error: {_me}')
-                # Patch proxy name so _draw_proxy_meshes finds the mesh
-                prxs[idx]['name'] = f'proxy:\\custom\\{chosen}.001'
-                self.viewport.proxies = prxs
-        combo.bind('<<ComboboxSelected>>', _on_model_select)
+
+        def select(event=None):
+            prx['_preview_variant'] = choices[var.get()]
+            self._load_proxy_meshes_to_viewport(proxies)
+            self.viewport.tkExpose(None)
+
+        def import_variant():
+            path = filedialog.askopenfilename(
+                title='Добавить вариант proxy', filetypes=[('P3D', '*.p3d')])
+            if path:
+                prx['_preview_import'] = path
+                self._load_proxy_meshes_to_viewport(proxies)
+
+        combo.bind('<<ComboboxSelected>>', select)
+        tk.Button(sw_frame, text='+', command=import_variant).pack(side=tk.LEFT, padx=(4, 0))
+        if not valid_transform(prx):
+            tk.Label(sw_frame, text='Ошибка позиции', bg=T['bg_widget'], fg=T['c_err']).pack(side=tk.RIGHT)
 
     def _update_cpp_from_working(self):
         """Add new proxies from current P3D to config.cpp with Russian display names."""
@@ -6470,17 +6625,14 @@ class App:
         except ValueError:
             return
         proxies = (self._raw_model or {}).get('proxies', [])
-        if idx >= len(proxies): return
+        if idx >= len(proxies) or not np.isfinite((x, y, z)).all():
+            return
+        self._begin_proxy_history(idx)
         proxies[idx]['pos'] = [x, y, z]
         # Update viewport display
         if USE_GL and hasattr(self, 'viewport'):
             self.viewport.proxies = proxies
-        # Also update all loaded model states
-        for st in self._models.values():
-            if st.get('status') == 'ready' and st.get('raw'):
-                prx_list = st['raw'].get('proxies', [])
-                if idx < len(prx_list):
-                    prx_list[idx]['pos'] = [x, y, z]
+        self._end_proxy_history()
         self.status.config(text=f'Прокси #{idx} обновлён')
 
     def _auto_split_for_multi_material(self, idx):
@@ -6722,11 +6874,14 @@ class App:
 
     def _update_mat_panel(self):
         """Обновляет содержимое панели управления материалами."""
-        if self._mat_panel is None:
+        self._mat_panel_dirty = True
+        if self._mat_panel is None or self._active_icon[0] != 'mats':
             return
+        self._mat_panel_dirty = False
         T = self._T()
-        for w in self._mat_panel.winfo_children():
-            w.destroy()
+        self._clear_section_widgets(self._mat_panel)
+        self._mat_canvas.yview_moveto(0)
+        self.root.after_idle(self._mat_bind_wheel, self._mat_panel)
 
         raw = self._raw_model
         if raw is None:
@@ -6741,15 +6896,13 @@ class App:
         nf       = raw['nf']
         n_mats   = raw['n_mats']
 
-        # Список материалов
-        for i, mat in enumerate(mat_list):
-            short = os.path.basename(mat.replace('\\', os.sep)) or mat
-            lbl = tk.Label(self._mat_panel, text=f'[{i}] {short}',
-                           bg=T['bg_side'], fg=T['fg_text'],
-                           font=(T['font_fam'], T['font_sz'] - 1),
-                           wraplength=None, anchor='w')
-            lbl.pack(padx=16, anchor='w', pady=1, fill=tk.X)
-            self._tw_labels.append((lbl, 'bg_side', 'fg_text', 'normal'))
+        exact = raw.get('exact_materials', False)
+        state = self._models.get(self._active_idx, {})
+        texture_paths = (state.get('tex_data') or {}).get('group_paths', {})
+        surface_refs = raw.get('surface_textures', {})
+        auto_alpha = {key: _default_material_alpha(
+            texture_paths.get(key, (None, None))[0] or surface_refs.get(key, ('', ''))[0])
+            for key in mat_list}
 
         # ── v3.1.7: Per-material ALPHA BLENDING (чеклисты) ─────────────────────
         sep_alpha = tk.Frame(self._mat_panel, bg=T['bg_sep'], height=1)
@@ -6757,14 +6910,14 @@ class App:
         self._tw_seps.append(sep_alpha)
 
         alpha_hdr = tk.Label(self._mat_panel,
-                            text='ALPHA BLENDING (прозрачность по материалу)',
+                            text=f'Прозрачность · {len(mat_list)} материалов',
                             bg=T['bg_side'], fg=T['fg_label'],
                             font=(T['font_fam'], T['font_sz'] - 1, 'bold'))
         alpha_hdr.pack(padx=16, anchor='w', fill=tk.X)
         self._tw_labels.append((alpha_hdr, 'bg_side', 'fg_label', 'bold'))
 
         alpha_hint = tk.Label(self._mat_panel,
-                              text='Включайте для стёкол, сеток, прозрачных тканей.\nПо умолчанию всё выключено (как раньше).',
+                              text='Текстуры _ca используют альфа-канал автоматически.',
                               bg=T['bg_side'], fg=T['fg_muted'],
                               font=(T['font_fam'], T['font_sz'] - 3),
                               wraplength=None)
@@ -6780,19 +6933,16 @@ class App:
 
         for i, mat in enumerate(mat_list):
             short = os.path.basename(mat.replace('\\', os.sep)) or mat or f'mat_{i}'
-            var = tk.BooleanVar(value=alpha_state.get(mat, False))
+            var = tk.BooleanVar(value=alpha_state.get(mat, auto_alpha[mat]))
 
             def _on_alpha_toggle(m=mat, v=var):
                 # m захватывается через default-arg (избегаем closure NameError)
-                if v.get():
-                    self.viewport._alpha_mats[m] = True
-                else:
-                    self.viewport._alpha_mats.pop(m, None)
+                self.viewport._alpha_mats[m] = bool(v.get())
                 # persist в settings
                 self._app_settings['alpha_mats'] = dict(self.viewport._alpha_mats)
                 _save_app_settings(self._app_settings)
                 # перерисовка
-                try: self.viewport.redraw()
+                try: self.viewport.tkExpose(None)
                 except Exception: pass
 
             cb = tk.Checkbutton(
@@ -6823,18 +6973,16 @@ class App:
                 self.viewport._alpha_mats[m] = True
             self._app_settings['alpha_mats'] = dict(self.viewport._alpha_mats)
             _save_app_settings(self._app_settings)
-            try: self.viewport.redraw()
+            try: self.viewport.tkExpose(None)
             except Exception: pass
 
         def _alpha_none():
-            # v3.2.0: in-place update
             for m, v in self._alpha_vars.items():
-                v.set(False)
-            self.viewport._alpha_mats.clear()
-            self._app_settings['alpha_mats'] = {}
+                self.viewport._alpha_mats.pop(m, None)
+                v.set(auto_alpha[m])
+            self._app_settings['alpha_mats'] = dict(self.viewport._alpha_mats)
             _save_app_settings(self._app_settings)
-            try: self.viewport.redraw()
-            except Exception: pass
+            self.viewport.tkExpose(None)
 
         b_all = tk.Button(alpha_btn_row, text='Все ВКЛ', relief='flat',
                           bg=T['btn_bg'], fg=T['btn_fg'],
@@ -6866,7 +7014,7 @@ class App:
                         n_found += 1
             self._app_settings['alpha_mats'] = dict(self.viewport._alpha_mats)
             _save_app_settings(self._app_settings)
-            try: self.viewport.redraw()
+            try: self.viewport.tkExpose(None)
             except Exception: pass
             if n_found:
                 self._status(f'Alpha: подсвечено {n_found} мат. (glass/window/...)', '#a6e3a1')
@@ -6880,6 +7028,15 @@ class App:
         b_sug.pack(side=tk.LEFT, padx=(4, 0))
         self._tw_buttons.append((b_sug, 'normal'))
 
+
+        if exact:
+            self._btn(self._mat_panel, 'Вернуть группы и грани из P3D',
+                      self._restore_p3d_material_groups).pack(fill=tk.X, padx=16, pady=(6, 2))
+            hint = tk.Label(self._mat_panel, bg=T['bg_side'], fg=T['fg_muted'],
+                            text='Пороги и границы действуют после ручного применения.',
+                            wraplength=270, justify=tk.LEFT, anchor='w')
+            hint.pack(fill=tk.X, padx=16, pady=(0, 2))
+            self._tw_labels.append((hint, 'bg_side', 'fg_muted', 'normal'))
 
         # ── UV Threshold (показывается для ВСЕХ моделей) ─────────────────────
         sep_uv = tk.Frame(self._mat_panel, bg=T['bg_sep'], height=1)
@@ -7208,7 +7365,7 @@ class App:
                     for i, var_tuple in enumerate(self._split_vars or []):
                         if i < len(splits):
                             try:
-                                var_tuple[0].set(int(splits[i]))
+                                var_tuple.set(int(splits[i]))
                             except Exception:
                                 pass
                     # Запускаем _recompute_mats
@@ -7657,12 +7814,8 @@ class App:
             splits = [s for s in (split, split2) if s and s > 0]
             splits.sort()
         else:
-            # Обновляем self._cur_split/2 для обратной совместимости
-            if len(splits) >= 1:
-                self._cur_split = splits[0]
-            if len(splits) >= 2:
-                self._cur_split2 = splits[1]
-            self._cur_swap = swap
+            split = splits[0] if splits else 0
+            split2 = splits[1] if len(splits) > 1 else 0
 
         def get_mi(fi):
             """Возвращает индекс материала для face fi (0..n_mats-1).
@@ -7741,9 +7894,12 @@ class App:
             good_ti = ti_arr[good_mask]
             good_mi = mi_arr[good_mask]
             for ti, mi in zip(good_ti.tolist(), good_mi.tolist()):
-                mat = mat_list[mi] if mat_list else ''
-                if not mat:
+                if raw.get('exact_materials') and not splits and not swap:
                     mat = face_mats[ti] if ti < len(face_mats) else ''
+                else:
+                    mat = mat_list[mi] if mat_list else ''
+                    if not mat:
+                        mat = face_mats[ti] if ti < len(face_mats) else ''
                 key = mat.lower().replace('\\', '/').strip()
                 if key not in mat_groups_dict:
                     mat_groups_dict[key] = {'path': mat, 'tris': []}
@@ -7773,30 +7929,16 @@ class App:
         _dbg(f'recompute: uv={uv_limit} edge={edge_mult} robust={robust_limit:.4f} limit={limit:.2f} → {len(all_tris)}/{nf} tris, {len(new_mat_groups)} groups')
         dbg_cat('recompute', f'uv={uv_limit} edge={edge_mult} → {len(all_tris)}/{nf} tris, {len(new_mat_groups)} groups')
 
-        self._cur_split    = split
-        self._cur_split2   = split2
-        self._cur_swap     = swap
+        self._cur_split = split or 0
+        self._cur_split2 = split2 or 0
+        self._cur_splits = list(splits)
+        self._cur_swap = swap
         self._cur_uv_limit = uv_limit
         self._cur_edge_mult = edge_mult
-        raw['uv_limit']    = uv_limit
-        raw['edge_mult']   = edge_mult
-        raw['limit']       = limit
-        self.mat_groups   = new_mat_groups
-        self.tris         = all_tris
-
-        # v2.3: обновляем state активной модели (tex_data cache + mat_groups),
-        # иначе _resolve_textures_for использует устаревший список.
-        if self._active_idx is not None and self._active_idx in self._models:
-            self._models[self._active_idx]['mat_groups'] = new_mat_groups
-            self._models[self._active_idx]['tex_data'] = {}
-
-        if USE_GL:
-            self._status('Перестройка меша...', '#f9e2af')
-            self.root.update_idletasks()
-            self.viewport.load_mesh(raw['pts'], raw['nrms'], all_tris,
-                                    raw['uvs'], new_mat_groups)
-            self.root.update_idletasks()
-            self._auto_tex(self.current_file, None, new_mat_groups)
+        raw['uv_limit'] = uv_limit
+        raw['edge_mult'] = edge_mult
+        raw['limit'] = limit
+        self._show_material_geometry(all_tris, new_mat_groups)
 
         two_split_mode = (n_mats >= 2 and len(splits) >= 2)
         swap_s = ' своп' if swap else ''
@@ -7804,6 +7946,41 @@ class App:
         self._status(f'✔ [{split}{s2_s}]{swap_s}', '#a6e3a1')
         _dbg(f'_recompute_mats: s1={split} s2={split2} swap={swap} '
              f'two_split={two_split_mode} groups={len(new_mat_groups)} tris={len(all_tris)}')
+
+    def _show_material_geometry(self, triangles, groups):
+        self.tris = triangles
+        self.mat_groups = groups
+        state = self._models.get(self._active_idx)
+        if state is not None:
+            state.update(self._model_state_snapshot())
+            selected = state.get('_selected_faces')
+            if selected:
+                selected.intersection_update(map(tuple, triangles))
+
+        if USE_GL:
+            self.viewport.tkMakeCurrent()
+            self.viewport.load_mesh(self.pts, self.nrms, triangles, self.uvs, groups)
+            self.viewport._mesh_loaded_for_idx = self._active_idx
+            self._resolve_textures_for(self._active_idx)
+            self._sync_workspace()
+            self.viewport.tkExpose(None)
+
+    def _restore_p3d_material_groups(self):
+        raw = self._raw_model
+        if not raw or not raw.get('exact_materials'):
+            return
+        faces = raw['best_tris']
+        groups = {}
+        for triangle, material in zip(faces, raw['face_mats'], strict=True):
+            groups.setdefault(material, []).append(triangle)
+        self._cur_split = self._cur_split2 = 0
+        self._cur_splits = []
+        self._cur_swap = False
+        self._cur_uv_limit = raw['uv_limit'] = 1.5
+        self._cur_edge_mult = raw['edge_mult'] = 50.0
+        self._show_material_geometry(faces, list(groups.items()))
+        self._update_mat_panel()
+        self._status('Материалы и грани восстановлены из P3D')
 
     # ── Применение темы ──────────────────────────────────────────────────────
 
@@ -7835,6 +8012,24 @@ class App:
         font_fam = T.get('font_fam', 'Segoe UI')
         font_sz = T.get('font_sz', 10)
         # v0.1.51: именованные стили — обновляются через style.configure() при смене темы
+        ts.configure('.', background=bg_side, foreground=fg_text, bordercolor=bg_sep,
+                     fieldbackground=bg_widget, troughcolor=bg_main, font=(font_fam, font_sz))
+        ts.configure('TButton', background=btn_bg, foreground=btn_fg,
+                     lightcolor=btn_bg, darkcolor=btn_bg)
+        ts.map('TButton', background=[('active', btn_hover), ('pressed', btn_hover)],
+               foreground=[('disabled', fg_muted)])
+        ts.layout('Workspace.TRadiobutton', [
+            ('Toolbutton.border', {'sticky': 'nswe', 'children': [
+                ('Toolbutton.padding', {'sticky': 'nswe', 'children': [
+                    ('Toolbutton.label', {'sticky': 'nswe'})]})]})])
+        ts.configure('Workspace.TRadiobutton', background=btn_bg, foreground=btn_fg, padding=(10, 3))
+        ts.map('Workspace.TRadiobutton',
+               background=[('selected', accent_bg), ('active', btn_hover)],
+               foreground=[('selected', accent_fg)])
+        ts.configure('TEntry', insertcolor=fg_text, lightcolor=bg_sep, darkcolor=bg_sep)
+        ts.configure('TNotebook.Tab', background=btn_bg)
+        ts.map('TNotebook.Tab', background=[('selected', accent_bg), ('active', btn_hover)],
+               foreground=[('selected', accent_fg)])
         ts.configure('Sidebar.TFrame', background=bg_side)
         ts.configure('Sidebar.TLabel', background=bg_side, foreground=fg_text,
                      font=(font_fam, font_sz))
@@ -8184,6 +8379,57 @@ class App:
         # Обновляем кнопки оси proxy
         self._refresh_axis_btns()
 
+    def _viewer_theme(self):
+        settings = self._app_settings
+        name = settings.get('theme_name', 'Teal Dark')
+        theme = PRESET_THEMES.get(name, DEFAULT_THEME).copy()
+        theme.update({key: value for key, value in settings.get('custom_colors', {}).items()
+                      if key in theme})
+        for key in ('font_fam', 'font_sz'):
+            if settings.get(key):
+                theme[key] = settings[key]
+
+        return theme
+
+    def _effective_theme(self):
+        theme = self._viewer_theme()
+        self._hub_active = False
+        if self._app_settings.get('appearance_source', 'auto') == 'auto':
+            path = find_hub_theme()
+            try:
+                stat = path.stat() if path is not None else None
+            except OSError:
+                stat = None
+            signature = (path, stat.st_mtime_ns, stat.st_size) if stat else None
+            if signature != self._hub_signature:
+                try:
+                    self._hub_palette = read_hub_palette(path) if signature else {}
+                except (OSError, ValueError):
+                    if self._hub_signature is None or self._hub_signature[0] != path:
+                        self._hub_palette = {}
+                self._hub_signature = signature
+            self._hub_active = bool(self._hub_palette)
+            theme.update(self._hub_palette)
+        return theme
+
+    def _refresh_appearance(self):
+        self.theme = self._effective_theme()
+        self._apply_theme()
+        if self._app_settings.get('gradient_enabled') and not self._hub_active:
+            self._apply_sidebar_gradient(self.theme['bg_side'], self._app_settings.get(
+                'gradient_color2', self.theme['bg_main']))
+        else:
+            self._clear_sidebar_gradient()
+        if self._active_icon[0] in self._icon_btns:
+            key = self._active_icon[0]
+            self._icon_btns[key].configure(fg=self.theme['accent_bg'], bg=self.theme['bg_widget'])
+            self._icon_btn_outers[key].configure(bg=self.theme['bg_widget'])
+
+    def _watch_hub_appearance(self):
+        if self._effective_theme() != self.theme:
+            self._refresh_appearance()
+        self.root.after(2000, self._watch_hub_appearance)
+
     def _get_font(self, level: str, size_delta: int = 0):
         """Возвращает кортеж шрифта с учётом сохранённых стилей текста."""
         T = self.theme
@@ -8207,6 +8453,11 @@ class App:
         relief = T.get('btn_relief', 'flat')
 
         self.root.configure(bg=T['bg_main'])
+        for name in ('_controls_window', '_mod_browser', '_uv_editor'):
+            window = getattr(self, name, None)
+            if window is not None and window.winfo_exists():
+                window.configure(bg=T['bg_main'])
+                self._apply_palette_recursive(window)
         try: self._side.configure(bg=T['bg_side'], width=T['side_w'])
         except Exception: pass
         try: self._vp_frame.configure(bg=T['gl_bg'])
@@ -8270,10 +8521,6 @@ class App:
             self.viewport.bg_color = (r, g, b)
         except Exception: pass
 
-        try:
-            self._toggle_btn.configure(bg=T['bg_main'], fg=T['fg_label'])
-        except Exception:
-            pass
 
     def _reorder_sections(self):
         """Перепаковать секции в новом порядке."""
@@ -8395,7 +8642,18 @@ class App:
         themes_inner = tk.Frame(themes_card, bg=T['bg_side'])
         themes_inner.pack(fill=tk.X, padx=14, pady=14)
 
-        current_theme_name = self._app_settings.get('theme_name', 'Catppuccin')
+        source = tk.StringVar(value=self._app_settings.get('appearance_source', 'auto'))
+        source_row = ttk.Frame(themes_card)
+        source_row.pack(fill=tk.X, padx=14, pady=(8, 0), before=themes_inner)
+        ttk.Radiobutton(source_row, text='Авто — HUB RE FIX', value='auto',
+                        variable=source).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Radiobutton(source_row, text='Стиль P3D Viewer', value='viewer',
+                        variable=source).pack(side=tk.LEFT)
+        ttk.Label(themes_card, text='Активный источник — ' +
+                  ('HUB RE FIX' if self._hub_active else 'P3D Viewer')).pack(anchor=tk.W, padx=14, before=themes_inner)
+
+        viewer_theme = self._viewer_theme()
+        current_theme_name = self._app_settings.get('theme_name', 'Teal Dark')
         selected_theme_var = tk.StringVar(value=current_theme_name)
 
         swatch_frames = {}
@@ -8478,7 +8736,7 @@ class App:
         order_inner.pack(fill=tk.X, padx=8, pady=8)
 
         SECTION_DISPLAY_NAMES = {
-            'mods':     '⊞ Моды',
+            'mods':     '☰ Меню',
             'mats':     '◈ Материалы',
             'textures': '▦ Текстуры',
             'file':     '⊡ Файл',
@@ -8623,7 +8881,7 @@ class App:
 
         # Хранилище текущих цветов для редактирования
         saved_custom = self._app_settings.get('custom_colors', {})
-        custom_colors = {k: saved_custom.get(k, T.get(k, '#000000')) for k, _ in COLOR_LABELS}
+        custom_colors = {k: saved_custom.get(k, viewer_theme.get(k, '#000000')) for k, _ in COLOR_LABELS}
 
         def _make_color_row(parent, key, label):
             row = tk.Frame(parent, bg=T['bg_side'])
@@ -8730,7 +8988,7 @@ class App:
         font_row.pack(fill=tk.X, pady=4)
         tk.Label(font_row, text='Размер шрифта', bg=T['bg_side'], fg=T['fg_text'],
                  font=(T['font_fam'], 9)).pack(side=tk.LEFT)
-        font_var = tk.IntVar(value=self._app_settings.get('font_sz', T.get('font_sz', 9)))
+        font_var = tk.IntVar(value=viewer_theme.get('font_sz', 9))
         font_spin = tk.Spinbox(font_row, from_=7, to=14, textvariable=font_var,
                                width=4, bg=T['bg_widget'], fg=T['fg_text'],
                                buttonbackground=T['bg_sep'],
@@ -8747,7 +9005,7 @@ class App:
 
         FONT_OPTIONS = ['Segoe UI', 'Arial', 'Calibri', 'Consolas',
                         'Courier New', 'Tahoma', 'Verdana', 'Trebuchet MS']
-        font_fam_var = tk.StringVar(value=self._app_settings.get('font_fam', T.get('font_fam', 'Segoe UI')))
+        font_fam_var = tk.StringVar(value=viewer_theme.get('font_fam', 'Segoe UI'))
 
         font_combo_frame = tk.Frame(font_fam_row, bg=T['bg_side'])
         font_combo_frame.pack(side=tk.RIGHT)
@@ -8854,24 +9112,10 @@ class App:
         btn_row.pack(fill=tk.X, padx=20, pady=12)
 
         def apply_settings():
-            old_theme = self._T().copy()   # сохраняем старую тему ДО смены
-            name = selected_theme_var.get()
-            new_theme = PRESET_THEMES.get(name, DEFAULT_THEME).copy()
-            # Apply font size override
-            new_theme['font_sz'] = font_var.get()
-            # Применяем кастомные цвета (если есть изменения)
-            for k, v in custom_colors.items():
-                new_theme[k] = v
-            new_theme['font_fam'] = font_fam_var.get()
-            # Градиент
+            self._app_settings['appearance_source'] = source.get()
             self._app_settings['gradient_enabled'] = grad_enabled.get()
             self._app_settings['gradient_color2'] = grad_color2_val[0]
-            if grad_enabled.get():
-                self._apply_sidebar_gradient(new_theme['bg_side'], grad_color2_val[0])
-            else:
-                self._clear_sidebar_gradient()
-            self.theme = new_theme
-            self._app_settings['theme_name'] = name
+            self._app_settings['theme_name'] = selected_theme_var.get()
             # v0.1.23: используем icon_strip_order (тот же order_state) для icon_strip
             self._app_settings['icon_strip_order'] = list(order_state['items'])
             self._app_settings['custom_colors'] = dict(custom_colors)
@@ -8892,11 +9136,7 @@ class App:
             except Exception:
                 pass
             _save_app_settings(self._app_settings)
-            # v0.1.48: вызываем _apply_theme (включает _apply_palette_recursive) вместо _full_repaint
-            # _full_repaint заменял только widgets с старыми цветами из color_map — не покрывал всё
-            self._apply_theme()
-            self._refresh_treeview_styles()
-            self._apply_palette_recursive(self.root)
+            self._refresh_appearance()
             win.destroy()
 
         def cancel():
@@ -8962,7 +9202,7 @@ class App:
             del self._side_canvas._grad_photo
         except Exception:
             pass
-        self._app_settings['gradient_enabled'] = False
+        self._grad_colors = None
 
     def _repaint_ui(self):
         """Перекрашивает все виджеты под новую тему без перезапуска."""
@@ -9020,119 +9260,404 @@ class App:
         return found
 
     def _export_to_blender(self, p3d_paths):
-        """
-        Экспортирует список p3d файлов в OBJ+PNG и передаёт в Blender.
-        Запускается в фоновом потоке.
-        """
+        """Snapshot the current edits and prepare independent packages off the UI thread."""
         if not p3d_paths:
-            self.root.after(0, lambda: self._status('Нет моделей для экспорта', '#f38ba8'))
+            self._status('Нет моделей для экспорта', '#f38ba8')
             return
-
-        blender_exe = self._get_blender_exe()
-        if not blender_exe:
-            self.root.after(0, lambda: self._status('Blender не найден. Укажите путь в настройках.', '#f38ba8'))
+        blender = self._get_blender_exe()
+        if not blender:
+            self._status('Blender не найден. Укажите путь в настройках.', '#f38ba8')
             return
+        destination = filedialog.askdirectory(title='Папка для экспорта в Blender',
+            initialdir=self._app_settings.get('blender_export_dir') or None)
+        if not destination:
+            return
+        self._app_settings['blender_export_dir'] = destination
+        _save_app_settings(self._app_settings)
+        ready = {os.path.normcase(os.path.abspath(state['path'])): dict(state)
+                 for state in self._models.values() if state.get('status') == 'ready'}
+        if self.current_file:
+            key = os.path.normcase(os.path.abspath(self.current_file))
+            ready.setdefault(key, {}).update(self._model_state_snapshot())
+        offsets = self._scene_export_offsets()
+        self._status('Подготовка экспорта в Blender…')
 
-        export_dir = os.path.join(os.environ.get('TEMP', ''), 'p3d_viewer_export')
-        os.makedirs(export_dir, exist_ok=True)
-        queue_file = os.path.join(os.environ.get('TEMP', ''), 'p3d_blender_queue.txt')
-
-        exported_objs = []
-
-        for p3d_path in p3d_paths:
-            try:
-                model_name = os.path.splitext(os.path.basename(p3d_path))[0]
-                norm_path  = os.path.normcase(os.path.abspath(p3d_path))
-
-                # Берём уже загруженную модель с правильным сплитом если есть
-                pts = uvs = nrms = tris = mat_groups = tex_hint = None
-                if (self.current_file and
-                        os.path.normcase(os.path.abspath(self.current_file)) == norm_path):
-                    pts, uvs, nrms = self.pts, self.uvs, self.nrms
-                    tris, mat_groups = self.tris, self.mat_groups
-                    tex_hint = (self._raw_model or {}).get('tex_hint', '')
-                else:
-                    for st in self._models.values():
-                        if (st.get('status') == 'ready' and st.get('path') and
-                                os.path.normcase(os.path.abspath(st['path'])) == norm_path):
-                            pts, uvs, nrms = st['pts'], st['uvs'], st['nrms']
-                            tris, mat_groups = st['tris'], st['mat_groups']
-                            tex_hint = st.get('tex_hint', '')
-                            break
-
-                if pts is None:
-                    # Не загружена — парсим с учётом item_config
-                    cfg = _load_item_config(model_name)
-                    uv_lim  = cfg.get('uv_threshold',  1.5) if cfg else 1.5
-                    edge_m  = cfg.get('edge_threshold', 50)  if cfg else 50
-                    pts, uvs, nrms, tris, tex_hint, mat_groups, _ = parse_p3d(
-                        p3d_path, uv_limit=uv_lim, edge_mult=edge_m)
-
-                # Ищем текстуру для каждой группы материалов
-                tex_pngs = {}
+        def package():
+            manifests, errors = [], []
+            library = ProxyLibrary(PROXIES_DIR)
+            for path in dict.fromkeys(p3d_paths):
                 try:
-                    from PIL import Image as _PILImage
-                    paa_index   = self._build_paa_index(p3d_path)
-                    rvmat_index = self._build_rvmat_index(p3d_path)
-                    for gi, (mat_path, _) in enumerate(mat_groups):
-                        diff, _ = self._resolve_group_tex(
-                            paa_index, rvmat_index, p3d_path, mat_path)
-                        if diff and os.path.exists(diff):
-                            rgba = read_paa_cached(diff)
-                            if rgba is not None:
-                                png_name = (os.path.splitext(
-                                    os.path.basename(diff))[0] + '.png')
-                                png_path = os.path.join(export_dir, png_name)
-                                _PILImage.fromarray(rgba).save(png_path)
-                                tex_pngs[gi] = png_path
-                except Exception:
-                    pass
-
-                obj_path = os.path.join(export_dir, model_name + '.obj')
-                export_obj_multi(obj_path, pts, uvs, nrms, mat_groups, tex_pngs)
-                exported_objs.append(obj_path)
-
-                # Export proxy data as JSON if available
-                proxies = []
-                try:
-                    if (self.current_file and
-                            os.path.normcase(os.path.abspath(self.current_file)) == norm_path):
-                        proxies = (self._raw_model or {}).get('proxies', [])
+                    key = os.path.normcase(os.path.abspath(path))
+                    state = ready.get(key)
+                    if state:
+                        points, uvs, normals, groups = (state[k] for k in ('pts', 'uvs', 'nrms', 'mat_groups'))
+                        model_raw = state.get('raw') or {}
+                        proxies = model_raw.get('proxies', [])
+                        hint = state.get('tex_hint', '')
                     else:
-                        for st in self._models.values():
-                            if (st.get('status') == 'ready' and st.get('path') and
-                                    os.path.normcase(os.path.abspath(st['path'])) == norm_path):
-                                proxies = st.get('raw', {}).get('proxies', [])
-                                break
-                    if proxies:
-                        prx_path = os.path.join(export_dir, model_name + '_proxies.json')
-                        with open(prx_path, 'w', encoding='utf-8') as f:
-                            json.dump(proxies, f)
-                except Exception:
-                    pass
-            except Exception as e:
-                _write_log('blender_export_error.txt', [str(p3d_path), str(e)])
+                        points, uvs, normals, _, hint, groups, model_raw = parse_p3d(path)
+                        proxies = model_raw.get('proxies', [])
+                    mesh = dict(pts=points, uvs=uvs, nrms=normals, mat_groups=groups)
+                    texture_key = _surface_cache_key((material for material, _ in groups), hint, model_raw)
+                    td = (state or {}).get('tex_data') or {}
+                    if td.get('key') != texture_key:
+                        td = self._prepare_model_textures(path, texture_key)
+                    textures = {}
+                    manual = (state or {}).get('_manual_textures', {})
+                    for material, _ in groups:
+                        diff, normal = td['group_paths'].get(material, (None, None))
+                        if not diff:
+                            fb_diff, fb_normal = td['fallback']
+                            diff, normal = fb_diff, normal or fb_normal
+                        textures[material] = (manual.get('diff', td['decoded'].get(diff)),
+                                              manual.get('normal', td['decoded'].get(normal)))
+                    workspace = self._mod_workspaces.get(path)
+                    unpacked = getattr(self, '_mods_unpacked', None) or _find_unpacked_dir()
+                    attachments = []
+                    for point in proxies:
+                        if not valid_transform(point):
+                            continue
+                        preview = None
+                        variant = point.get('_preview_variant')
+                        if variant != '' and reference_path(point.get('name', '')):
+                            def resolve(reference):
+                                if found := _resolve_workspace_proxy(reference, workspace):
+                                    return found
+                                if found := _find_proxy_file(reference, unpacked):
+                                    return found
+                                basename = _proxy_basename_normalize(reference)
+                                for folder in (PROXIES_DIR, os.path.join(SCRIPT_DIR, 'proxies')):
+                                    candidate = os.path.join(folder, basename)
+                                    if os.path.isfile(candidate):
+                                        return candidate
+                                return None
 
-        if not exported_objs:
-            self.root.after(0, lambda: self._status('Ошибка экспорта моделей', '#f38ba8'))
+                            try:
+                                decoded = library.load(point['name'], variant, resolve, _parse_attachment_mesh)
+                                if decoded:
+                                    preview = dict(pts=decoded['pts'].tolist(), nrms=[], uvs=[],
+                                                   mat_groups=[('', decoded['tris'].tolist())])
+                            except Exception as exc:
+                                _dbg(f'Blender proxy {point["name"]}: {exc}')
+                        attachments.append((point, preview))
+                    manifests.append(write_model_package(destination, os.path.splitext(os.path.basename(path))[0],
+                                                         mesh, textures, attachments, offsets.get(key, (0, 0, 0))))
+                except Exception as exc:
+                    errors.append(f'{path}: {exc}')
+            if manifests:
+                try:
+                    launch_import(blender, manifests)
+                except Exception as exc:
+                    errors.append(str(exc))
+            if errors:
+                _write_log('blender_export_error.txt', errors)
+            return len(manifests), errors
+
+        if not hasattr(self, '_blender_export_executor'):
+            self._blender_export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='blender-export')
+        future = self._blender_export_executor.submit(package)
+
+        def done():
+            if not future.done():
+                self.root.after(50, done)
+                return
+            count, errors = future.result()
+            text = f'Пакетов для Blender: {count}'
+            if errors:
+                text += f'. Ошибок: {len(errors)}. См. blender_export_error.txt'
+            self._status(text, '#f9e2af' if errors else '#a6e3a1')
+
+        self.root.after(50, done)
+
+    def _set_scene_mode(self, scene):
+        self._scene_mode = scene
+        if USE_GL:
+            self.viewport.pan_x = self.viewport.pan_y = 0.
+            self._sync_workspace()
+
+    def _sync_workspace(self):
+        if not USE_GL:
+            return
+        view = self.viewport
+        state = self._models.get(self._active_idx)
+        view.on_face_pick = self._toggle_mesh_face
+        view.on_proxy_begin = self._begin_proxy_history
+        view.on_proxy_end = self._end_proxy_history
+        view.on_movement_strength = self._set_movement_strength
+        view.movement_strength = self._app_settings.get('movement_strength', 1.)
+        view.active_object_offset = self._scene_positions.get(self._active_idx, (0, 0, 0))
+        view.face_camera = None
+        view.face_points = np.asarray(self.pts, dtype=np.float32) if state and self.pts else None
+        view.face_triangles = self.tris if state else []
+        view.selected_faces = state.setdefault('_selected_faces', set()) if state else set()
+        view.scene_view = None
+        view.scene_objects = []
+        if self._scene_mode:
+            models = {index: item for index, item in self._models.items() if item.get('status') == 'ready'}
+            offsets, center, scale = scene_layout(models)
+            for index in offsets:
+                extra = self._scene_positions.get(index, (0, 0, 0))
+                offsets[index] = tuple(a + b for a, b in zip(offsets[index], extra))
+            view.scene_view = (center, scale, offsets.get(self._active_idx, (0, 0, 0)))
+            for index, item in models.items():
+                if index not in offsets or index == self._active_idx:
+                    continue
+                key = (index, id(item['pts']), id(item['tris']))
+                geometry = self._scene_vectors.get(key)
+                if geometry is None:
+                    indices = np.asarray(item['tris'], dtype=np.int32).reshape(-1)
+                    geometry = np.ascontiguousarray(np.asarray(item['pts'], dtype=np.float32)[indices])
+                    self._scene_vectors = {k: v for k, v in self._scene_vectors.items() if k[0] != index}
+                    self._scene_vectors[key] = geometry
+                view.scene_objects.append((offsets[index], geometry))
+        editor = getattr(self, '_uv_editor', None)
+        if editor and editor.winfo_exists():
+            editor.refresh()
+
+    def _scene_export_offsets(self):
+        models = {index: item for index, item in self._models.items() if item.get('status') == 'ready'}
+        offsets = scene_layout(models)[0] if self._scene_mode else {key: (0, 0, 0) for key in models}
+        return {os.path.normcase(os.path.abspath(models[index]['path'])):
+                    tuple(a + b for a, b in zip(offset, self._scene_positions.get(index, (0, 0, 0))))
+                for index, offset in offsets.items()}
+
+    def _edit_scene_position(self):
+        from tkinter import simpledialog
+        index = self._active_idx
+        if index is None:
+            self._status('Выберите модель.', '#f9e2af')
+            return
+        old = self._scene_positions.get(index, (0., 0., 0.))
+        text = simpledialog.askstring('Позиция модели', 'Смещение X Y Z (через пробел):',
+                                      initialvalue=' '.join(str(x) for x in old), parent=self.root)
+        if text is None:
+            return
+        try:
+            new = tuple(float(x.replace(',', '.')) for x in text.split())
+            if len(new) != 3 or not np.isfinite(new).all():
+                raise ValueError
+        except ValueError:
+            self._status('Введите три числа через пробел.', '#f38ba8')
             return
 
-        if _is_blender_running():
-            with open(queue_file, 'a', encoding='utf-8') as f:
-                for obj in exported_objs:
-                    f.write(obj + '\n')
-            n = len(exported_objs)
-            self.root.after(0, lambda: self._status(f'Добавлено в Blender: {n} моделей', '#a6e3a1'))
+        def place(position):
+            self._scene_positions[index] = position
+            self._sync_workspace()
+
+        place(new)
+        self._remember_edit(lambda: place(old), lambda: place(new))
+
+    def _set_movement_strength(self, strength):
+        self._app_settings['movement_strength'] = strength
+        self._status(f'Чувствительность движения: ×{strength:.2f}')
+
+    def _nudge_workspace(self, direction):
+        index = self._active_idx
+        if index not in self._models or not USE_GL:
+            return
+        view = self.viewport
+        i = view.selected_proxy
+        point = view.proxies[i] if view.show_proxies and 0 <= i < len(view.proxies) else None
+        axis = view._proxy_key
+        if point and (point.get('locked') or not valid_transform(point)):
+            return
+        if axis in ('x', 'y', 'z'):
+            coordinate = 'xyz'.index(axis)
+            sign = 1 if direction in ('right', 'up') else -1
+        elif direction in ('right', 'left'):
+            coordinate, sign = 0, 1 if direction == 'right' else -1
         else:
-            if os.path.exists(queue_file):
-                os.remove(queue_file)
-            bridge_path = os.path.join(export_dir, 'p3d_bridge.py')
-            with open(bridge_path, 'w', encoding='utf-8') as f:
-                f.write(_BLENDER_BRIDGE_SCRIPT)
-            args = [blender_exe, '--python', bridge_path, '--'] + exported_objs
-            subprocess.Popen(args)
-            n = len(exported_objs)
-            self.root.after(0, lambda: self._status(f'Blender запущен: {n} моделей', '#a6e3a1'))
+            coordinate, sign = (2 if point else 1), (1 if direction == 'up' else -1)
+        basis = np.eye(3)[coordinate]
+        if point and view._local_space:
+            basis = np.asarray(point['mat'][coordinate * 3:coordinate * 3 + 3])
+        delta = basis * (.005 * view.movement_strength * sign)
+        if point:
+            self._begin_proxy_history(i)
+            point['pos'] = (np.asarray(point['pos']) + delta).tolist()
+            self._on_proxy_transform_live(i)
+            self._end_proxy_history()
+            return
+        old = self._scene_positions.get(index, (0., 0., 0.))
+        new = tuple(np.asarray(old) + delta)
+
+        def place(position):
+            self._scene_positions[index] = position
+            if index == self._active_idx or self._scene_mode:
+                self._sync_workspace()
+
+        place(new)
+        self._remember_edit(lambda: place(old), lambda: place(new))
+
+    def _toggle_mesh_face(self, face):
+        if face is None or self._active_idx not in self._models:
+            return
+        faces = self._models[self._active_idx].setdefault('_selected_faces', set())
+        faces.symmetric_difference_update({face})
+        editor = getattr(self, '_uv_editor', None)
+        if editor and editor.winfo_exists():
+            editor.refresh()
+        self._status(f'Выбрано граней: {len(faces)}')
+
+    def _open_uv_editor(self):
+        editor = getattr(self, '_uv_editor', None)
+        if editor and editor.winfo_exists():
+            editor.lift()
+            return
+
+        def read():
+            state = self._models.get(self._active_idx, {})
+            ready = state.get('status') == 'ready'
+            uv = self.uvs if ready and self.uvs is not None else []
+            triangles = self.tris if len(uv) and self.tris is not None else []
+            faces = state.get('_selected_faces', set()) if len(uv) else set()
+            td = state.get('tex_data') or {}
+            fallback = td.get('fallback', (None, None))[0]
+            group_paths = td.get('group_paths', {})
+            matched = next((name for name, group in self.mat_groups
+                            if faces and any(tuple(face) in faces for face in group)), None)
+            resolved = group_paths.get(matched, (None, None))[0] or fallback
+            if resolved is None and not faces:
+                resolved = next((pair[0] for pair in group_paths.values() if pair[0]), None)
+            texture = state.get('_manual_textures', {}).get('diff', td.get('decoded', {}).get(resolved))
+            name = os.path.basename(state.get('path', '')) if ready else ''
+            mirror = bool(getattr(getattr(self, 'viewport', None), '_mirror_uv_enabled', False))
+            return name, uv, triangles, faces, texture, mirror
+
+        def select(all_faces):
+            state = self._models.get(self._active_idx)
+            if state is None or not read()[0]:
+                return
+            chosen = state.setdefault('_selected_faces', set())
+            chosen.clear()
+            if all_faces and self.uvs is not None and self.tris is not None:
+                chosen.update(map(tuple, self.tris))
+            self._uv_editor.refresh()
+
+        self._uv_editor = UVEditor(self.root, read, select, self._apply_workspace_uv,
+                                   self._undo_workspace, self._redo_workspace, self._T)
+        self._uv_editor.configure(bg=self.theme['bg_main'])
+        self._apply_palette_recursive(self._uv_editor)
+
+    def _apply_workspace_uv(self, offset, scale, angle):
+        index = self._active_idx
+        if index not in self._models:
+            raise ValueError('Сначала откройте модель')
+        original = self._model_state_snapshot()
+        state = self._models[index]
+        original['selected'] = set(state.get('_selected_faces', set()))
+        edited = transform_uv(original, original['selected'], offset, scale, angle)
+
+        def apply(snapshot):
+            model = self._models.get(index)
+            if model is None:
+                return
+            for key in ('pts', 'nrms', 'uvs', 'tris', 'mat_groups', 'raw'):
+                model[key] = snapshot[key]
+            model['_selected_faces'] = set(snapshot['selected'])
+            if self._active_idx == index:
+                self._restore_model_state(model)
+                if USE_GL:
+                    self.viewport.load_mesh(self.pts, self.nrms, self.tris, self.uvs, self.mat_groups)
+                    self.viewport._mesh_loaded_for_idx = index
+                    self._resolve_textures_for(index)
+            self._sync_workspace()
+
+        apply(edited)
+        self._remember_edit(lambda: apply(original), lambda: apply(edited))
+
+    def _begin_proxy_history(self, index):
+        proxies = (self._raw_model or {}).get('proxies', [])
+        if 0 <= index < len(proxies):
+            point = proxies[index]
+            self._proxy_edit_history = (point, list(point['pos']), list(point['mat']))
+
+    def _end_proxy_history(self):
+        edit = getattr(self, '_proxy_edit_history', None)
+        self._proxy_edit_history = None
+        if not edit:
+            return
+        point, pos, mat = edit
+        new_pos, new_mat = list(point['pos']), list(point['mat'])
+        if (pos, mat) == (new_pos, new_mat):
+            return
+
+        def apply(p, m):
+            point['pos'], point['mat'] = list(p), list(m)
+            for i, proxy in enumerate((self._raw_model or {}).get('proxies', [])):
+                if proxy is point:
+                    self._on_proxy_transform_live(i)
+                    break
+
+        self._remember_edit(lambda: apply(pos, mat), lambda: apply(new_pos, new_mat))
+
+    def _remember_edit(self, undo, redo):
+        self._undo_stack.append((undo, redo))
+        del self._undo_stack[:-12]
+        self._redo_stack.clear()
+
+    def _undo_workspace(self):
+        if self._undo_stack:
+            edit = self._undo_stack.pop()
+            edit[0]()
+            self._redo_stack.append(edit)
+            self._status('Правка отменена')
+
+    def _redo_workspace(self):
+        if self._redo_stack:
+            edit = self._redo_stack.pop()
+            edit[1]()
+            self._undo_stack.append(edit)
+            self._status('Правка повторена')
+
+    def _change_keyboard_axis(self, axis):
+        vp = getattr(self, 'viewport', None)
+        if vp is None:
+            return
+        if axis == 'space':
+            self._proxy_local_space = not self._proxy_local_space
+            vp._local_space = self._proxy_local_space
+        else:
+            vp._proxy_key = None if vp._proxy_key == axis else axis
+        if vp.on_axis_change:
+            vp.on_axis_change(vp._proxy_key)
+
+    def _bind_workspace_keys(self):
+        keys = read_bindings(self._app_settings)
+        self._workspace_actions = {}
+        for name, pair in keys.items():
+            for key in filter(None, pair):
+                self._workspace_actions.setdefault(key, name)
+        if getattr(self, '_workspace_keys_bound', False):
+            return
+        self._workspace_keys_bound = True
+        self._held_workspace_keys = set()
+        self.root.bind('<KeyPress>', self._workspace_keypress, add='+')
+        self.root.bind('<KeyRelease>', lambda event: self._held_workspace_keys.discard(event.keycode), add='+')
+        self.root.bind('<FocusOut>', lambda event: self._held_workspace_keys.clear(), add='+')
+
+    def _workspace_keypress(self, event):
+        if event.widget.winfo_class() in EDIT_FIELDS:
+            return
+        name = self._workspace_actions.get(event_key(event))
+        if not name:
+            return
+        if name in TOGGLE_ACTIONS:
+            if event.keycode not in self._held_workspace_keys:
+                self._held_workspace_keys.add(event.keycode)
+                self._change_keyboard_axis(name[-1] if name.startswith('axis_') else name)
+        elif name in ('left', 'right', 'up', 'down'):
+            self._nudge_workspace(name)
+        elif name == 'deselect':
+            if getattr(self, 'viewport', None) is not None:
+                self.viewport._deselect_proxy()
+        else:
+            {'undo': self._undo_workspace, 'redo': self._redo_workspace,
+             'uv': self._open_uv_editor}[name]()
+        return 'break'
+
+    def _edit_workspace_bindings(self):
+        binding_dialog(self, self._app_settings, _save_app_settings)
 
     def _resolve_tex(self, mat_path, p3d_path):
         """Ищет PAA текстуру по пути материала рядом с p3d файлом."""
@@ -9149,655 +9674,17 @@ class App:
                 return c
         return None
 
-    def _build_mods_panel(self, parent):
-        """Объединённая панель: список модов + загруженные модели + кнопки."""
-        dbg_cat('load', f'_build_mods_panel START: parent={parent}')
+    def _build_loaded_models_panel(self):
         T = self._T()
-        # v0.1.0: "Загружено" строится в правой панели, а не в sidebar
-        loaded_parent = getattr(self, '_loaded_outer', parent)
-        # v0.1.39: очистить loaded_parent ПЕРЕД созданием — иначе дублируется при _enable_mod/_enable_item
-        try:
-            for w in list(loaded_parent.winfo_children()):
-                w.destroy()
-        except Exception:
-            pass
-        # v0.1.40: очистить _footer_frame (иначе дублируются кнопки "Загрузить" / "Blender")
-        try:
-            for w in list(getattr(self, '_footer_frame').winfo_children()):
-                w.destroy()
-        except Exception:
-            pass
-        # v0.1.39: почистить orphan keys (без `/`) из disabled_items — legacy от v3.1
-        try:
-            di = self._app_settings.get('disabled_items', [])
-            if any('/' not in k for k in di):
-                di = [k for k in di if '/' in k]
-                self._app_settings['disabled_items'] = di
-                _save_app_settings(self._app_settings)
-        except Exception:
-            pass
+        loaded_parent = self._loaded_outer
+        self._models_search_var = tk.StringVar()
+        self._models_search_var.trace_add('write', lambda *_: self._update_models_panel())
 
-        if not hasattr(self, '_models_search_var'):
-            self._models_search_var = tk.StringVar()
-            self._models_search_var.trace_add('write', lambda *_: self._update_models_panel())
+        def export_loaded():
+            paths = [state['path'] for state in self._models.values() if state.get('status') == 'ready']
+            self._export_to_blender(paths)
 
-        unpacked = _find_unpacked_dir()
-        self._mods_unpacked = unpacked
-
-        if not unpacked:
-            tk.Label(parent,
-                     text='Папка _unpacked не найдена.\nОткройте мод в dos_mod_editor.',
-                     bg=T['bg_side'], fg=T['fg_muted'],
-                     font=(T['font_fam'], T['font_sz'] - 2),
-                     wraplength=190, justify=tk.LEFT).pack(padx=12, anchor='w', pady=6)
-
-            def _pick():
-                d = filedialog.askdirectory(title='Папка _unpacked')
-                if d:
-                    self._mods_unpacked = d
-                    for w in parent.winfo_children():
-                        w.destroy()
-                    self._build_mods_panel(parent)
-
-            tk.Button(parent, text='📁 Указать вручную', relief='flat',
-                      bg=T['btn_bg'], fg=T['btn_fg'],
-                      font=(T['font_fam'], T['font_sz'] - 1), padx=6, pady=2,
-                      command=_pick).pack(padx=12, anchor='w', pady=(0, 8))
-            # Создаём секцию "Загружено" и выходим
-            tk.Frame(loaded_parent, bg=T['bg_sep'], height=1).pack(fill=tk.X, padx=8, pady=(4, 2))
-            tk.Label(loaded_parent, text='Загружено:',
-                     bg=T['bg_side'], fg=T['accent_bg'],  # v0.1.52
-                     font=(T['font_fam'], T['font_sz'] - 1, 'bold')).pack(anchor='w', padx=12)
-            _lsf = tk.Frame(loaded_parent, bg=T['bg_side'])
-            _lsf.pack(fill=tk.X, padx=8, pady=(2, 2))
-            tk.Label(_lsf, text='🔍', bg=T['bg_side'], fg=T.get('fg_label', T['fg_text']),  # v0.1.46
-                     font=(T['font_fam'], T['font_sz'])).pack(side=tk.LEFT)
-            tk.Entry(_lsf, textvariable=self._models_search_var,
-                     bg=T['bg_widget'], fg=T['fg_text'],
-                     insertbackground=T['fg_text'], relief='flat',
-                     font=(T['font_fam'], T['font_sz'] - 1)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
-            # v2.6: scrollable список моделей (Canvas + Scrollbar + inner Frame)
-            # Решает проблему: фиксированная высота + скролл когда много моделей + нет моргания
-            # Контейнер чтобы canvas и scrollbar были рядом
-            _ml_container = tk.Frame(loaded_parent, bg=T['bg_side'])
-            # v2.9: адаптивный — растягивается когда окно увеличивается
-            _ml_container.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 6))
-            # v3.1.9: _models_scroll (Scrollbar widget) удалён — KirrieD: быть не должно визуально.
-            # Скролл мышью через <MouseWheel> bind ниже.
-            self._models_canvas = tk.Canvas(_ml_container, bg=T['bg_side'], bd=0, highlightthickness=0,
-                                              height=400)
-            # v0.1.47: mark чтобы recursive palette не трогал
-            self._models_canvas._palette_role = 'models_canvas'
-            self._models_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-            self._models_canvas.bind('<MouseWheel>',
-                lambda e: self._models_canvas.yview_scroll(int(-1 * (e.delta / 120)), 'units'))
-            self._models_inner = tk.Frame(self._models_canvas, bg=T['bg_side'])
-            self._models_inner_win = self._models_canvas.create_window((0, 0),
-                                                                         window=self._models_inner,
-                                                                         anchor='nw')
-            # Настройка scrollregion при изменении содержимого
-            def _on_inner_configure(e):
-                self._models_canvas.configure(scrollregion=self._models_canvas.bbox('all'))
-            self._models_inner.bind('<Configure>', _on_inner_configure, add='+')
-            # v3.1.9: MouseWheel bind уже добавлен выше (при создании canvas)
-            # Словарь строк: idx -> (frame, label, close_btn) для in-place обновления
-            self._model_rows = {}
-            self._update_models_panel()
-            return
-
-        tk.Label(parent, text='Доступные моды:',
-                 bg=T['bg_side'], fg=T['accent_bg'],  # v0.1.52: accent (виден на любой теме)
-                 font=(T['font_fam'], T['font_sz'] - 1, 'bold')).pack(anchor='w', padx=12, pady=(6, 2))
-
-        mods_search_var = tk.StringVar()
-        _msf = tk.Frame(parent, bg=T['bg_side'])
-        _msf.pack(fill=tk.X, padx=8, pady=(0, 2))
-        tk.Label(_msf, text='🔍', bg=T['bg_side'], fg=T.get('fg_label', T['fg_text']),  # v0.1.46
-                 font=(T['font_fam'], T['font_sz'])).pack(side=tk.LEFT)
-        tk.Entry(_msf, textvariable=mods_search_var,
-                 bg=T['bg_widget'], fg=T['fg_text'],
-                 insertbackground=T['fg_text'], relief='flat',
-                 font=(T['font_fam'], T['font_sz'] - 1)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
-
-        # ── Прокручиваемый список (v0.1.26: ttk.Treeview — native virtual list) ───────
-        list_outer = tk.Frame(parent, bg=T['bg_side'])
-        # v3.1.4: expand=True → растягивается на всё свободное место (50/50 с загружено)
-        list_outer.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
-        list_outer.pack_propagate(False)
-
-        # v0.1.26: ttk.Treeview с нативным виртуальным рендерингом
-        # Вместо 500-1000 виджетов tk рендерит только ~15 видимых строк
-        import tkinter.ttk as ttk
-        # v0.1.37: takefocus=0 — Treeview не получает фокус, обводка (focus ring) не рисуется
-        # Также добавили column 'off' для toggle disabled (⛔)
-        tree_cols = ('load', 'off')
-        self._mods_tree = ttk.Treeview(
-            list_outer, columns=tree_cols, show='tree headings',
-            selectmode='extended', height=15, takefocus=0)
-        self._mods_tree.heading('#0', text='Мод / Файл', anchor='w')
-        self._mods_tree.heading('load', text='✓')
-        self._mods_tree.heading('off', text='⛔')  # v0.1.38: больше и понятнее чем ⊘
-        self._mods_tree.column('#0', width=210, anchor='w', stretch=True)
-        self._mods_tree.column('load', width=24, anchor='center', stretch=False)
-        self._mods_tree.column('off', width=36, anchor='center', stretch=False)  # v0.1.38: 36 px (было 24)
-        self._mods_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        # v0.1.34-36: убрать focus ring + border (серая обводка вокруг Treeview/selected row)
-        try:
-            self._mods_tree.configure(borderwidth=0, highlightthickness=0, relief='flat',
-                                       highlightbackground=T.get('bg_side', '#131520'),
-                                       highlightcolor=T.get('bg_side', '#131520'))
-            # v0.1.36: tk option_add на уровне интерпретатора (style игнорирует clam focus)
-            self._mods_tree.tk.call('option', 'add', '*Treeview.highlightThickness', '0')
-            self._mods_tree.tk.call('option', 'add', '*Treeview.borderWidth', '0')
-            self._mods_tree.tk.call('option', 'add', '*TCombobox*Listbox.highlightThickness', '0')
-        except Exception:
-            pass
-        # v0.1.27: убрать белый focus border вокруг Treeview
-        tree_style = ttk.Style()
-        try:
-            tree_style.theme_use('clam')
-        except Exception:
-            pass
-        tree_style.configure('Treeview',
-            background=T.get('bg_side', '#131520'),
-            foreground=T.get('fg_text', '#e8eaf0'),
-            fieldbackground=T.get('bg_side', '#131520'),
-            borderwidth=0,
-            rowheight=22)
-        tree_style.configure('Treeview.Heading',
-            background=T.get('bg_widget', '#1d1f2e'),
-            foreground=T.get('fg_label', '#9ca0b0'),
-            relief='flat')
-        # v0.1.36: убрать Treeitem.focus из layout (рисует серую обводку вокруг selected row)
-        try:
-            tree_style.layout('Treeview.Item', [
-                ('Treeitem.padding', {'sticky': 'nswe', 'children': [
-                    ('Treeitem.image', {'side': 'left', 'sticky': ''}),
-                    ('Treeitem.indicator', {'side': 'left', 'sticky': ''}),
-                    ('Treeitem.text', {'side': 'left', 'sticky': ''})
-                ]})
-            ])
-        except Exception:
-            pass
-        tree_style.map('Treeview',
-            background=[('selected', T.get('accent_bg', '#3b82f6'))],
-            foreground=[('selected', '#ffffff')])
-        # v0.1.37: tag для disabled items (приглушённый текст)
-        self._mods_tree.tag_configure('disabled', foreground=T.get('fg_muted', '#6b7280'))
-        # ttk.Treeview использует style для border — widget-level borderwidth не поддерживается
-        # backward-compat alias для _mods_collect_selected
-        self._mods_scroll_frame = None  # больше не используется
-        canvas = None
-        scroll_frame = None
-
-        # ── Строим список модов (lazy loading) ───────────────────────────────
-        self._mods_data = {}
-        mods = _get_all_mods(unpacked)
-        dbg_cat('load', f'_build_mods_panel: unpacked={unpacked} mods_count={len(mods)}')
-
-        MAX_CHILDREN = 300  # v0.1.26: limit files per mod (Treeview не имеет hard limit)
-
-        def _build_children(mod_name, files):
-            """v0.1.26: вставить файлы как child rows в Treeview."""
-            tree = self._mods_tree
-            disabled_set = set(self._app_settings.get('disabled_items', []))
-            self._mods_data.setdefault('files', {})
-            # v0.1.41: сортировка файлов по алфавиту (case-insensitive)
-            sorted_files = sorted(files[:MAX_CHILDREN], key=lambda f: os.path.basename(f).lower())
-            for fpath in sorted_files:
-                fname = os.path.basename(fpath)
-                item_key = f'{mod_name}/{fname}'
-                # v0.1.38: disabled файлы НЕ вставляем в основной список (появляются в "Выключено")
-                if item_key in disabled_set:
-                    continue
-                child_var = tk.BooleanVar(value=False)
-                iid = item_key
-                tree.insert(mod_name, 'end', iid=iid,
-                            text=f'      {fname}',
-                            values=('☐', ''))
-                self._mods_data['files'][iid] = {
-                    'var': child_var, 'path': fpath, 'mod': mod_name, 'fname': fname
-                }
-            self._mods_data[mod_name]['files'] = files
-            self._mods_data[mod_name]['children'] = [
-                (f, self._mods_data['files'][f'{mod_name}/{os.path.basename(f)}']['var'])
-                for f in files[:MAX_CHILDREN]
-                if f'{mod_name}/{os.path.basename(f)}' in self._mods_data['files']
-            ]
-            # update parent count
-            n = len(self._mods_data[mod_name]['children'])
-            tree.set(mod_name, 'count', str(n))
-
-        # v0.1.26/27: lazy expand — при <<TreeviewOpen>> сканируем файлы
-        def _on_tree_open(event):
-            iid = self._mods_tree.focus()
-            if not iid or iid not in self._mods_data:
-                return
-            mn = iid
-            # пропустить placeholder child (iid начинается с __loading_)
-            children = self._mods_tree.get_children(mn)
-            if children and not any(c.startswith('__loading_') for c in children):
-                return  # уже загружены
-            def _load():
-                files = _get_mod_p3d_files(unpacked, mn)
-                def _update():
-                    # удаляем placeholder
-                    for c in list(self._mods_tree.get_children(mn)):
-                        if c.startswith('__loading_'):
-                            self._mods_tree.delete(c)
-                    if files:
-                        _build_children(mn, files)
-                        # обновить parent text с count
-                        n = sum(1 for c in self._mods_tree.get_children(mn)
-                                if not c.startswith('__loading_'))
-                        self._mods_tree.item(mn, text=f'  {mn}  ({n})')
-                    else:
-                        # нет файлов — пустой placeholder
-                        self._mods_tree.insert(mn, 'end', iid=f'__empty_{mn}',
-                                                 text='  нет .p3d файлов',
-                                                 values=(' ',))
-                try: self.root.after(0, _update)
-                except Exception: pass
-            import threading as _th
-            _th.Thread(target=_load, daemon=True).start()
-        self._mods_tree.bind('<<TreeviewOpen>>', _on_tree_open)
-
-        def _legacy_build_children(children_frame, files, mod_name, mod_var, child_var_list, mod_cb_ref):
-            """v0.1.26: deprecated — Treeview uses _build_children(mod_name, files) instead."""
-            pass  # legacy code, не вызывается после v0.1.26
-
-        disabled = self._app_settings.get('disabled_mods', [])
-        # v0.1.41: сортировка по алфавиту (case-insensitive)
-        active_mods   = sorted([m for m in mods if m not in disabled], key=str.lower)
-        disabled_mods = sorted([m for m in mods if m in disabled], key=str.lower)
-
-        _mod_row_refs = []  # [(mod_name, mod_container, toggle_fn)]
-        self._mods_file_index = {}  # v3.1.5: mod_name → list[basename] для поиска по файлам в свёрнутых папках
-
-        def _disable_mod(mn, container):
-            """Move mod to disabled list and remove its widget."""
-            d = self._app_settings.get('disabled_mods', [])
-            if mn not in d:
-                d.append(mn)
-            self._app_settings['disabled_mods'] = d
-            _save_app_settings(self._app_settings)
-            container.destroy()
-            _rebuild_disabled_section()
-
-        def _enable_mod(mn, dis_row):
-            """Remove mod from disabled list AND clean up any disabled items for this mod, rebuild."""
-            d = self._app_settings.get('disabled_mods', [])
-            if mn in d:
-                d.remove(mn)
-            self._app_settings['disabled_mods'] = d
-            # v3.1: также удаляем все выключенные отдельные файлы этого мода
-            di = self._app_settings.get('disabled_items', [])
-            di = [k for k in di if not k.startswith(f'{mn}/')]
-            self._app_settings['disabled_items'] = di
-            _save_app_settings(self._app_settings)
-            for w in parent.winfo_children():
-                w.destroy()
-            self._build_mods_panel(parent)
-
-        def _disable_item(mod_name, file_path, row):
-            """v3.1: отключить отдельный файл. Добавить в disabled_items, удалить виджет."""
-            fname = os.path.basename(file_path)
-            item_key = f'{mod_name}/{fname}'
-            di = self._app_settings.get('disabled_items', [])
-            if item_key not in di:
-                di.append(item_key)
-            self._app_settings['disabled_items'] = di
-            _save_app_settings(self._app_settings)
-            try: row.destroy()
-            except Exception: pass
-            _rebuild_disabled_section()
-
-        def _enable_item(mod_name, file_name):
-            """v3.1: включить отдельный файл обратно. Удалить из disabled_items, пересобрать панель."""
-            item_key = f'{mod_name}/{file_name}'
-            di = self._app_settings.get('disabled_items', [])
-            if item_key in di:
-                di.remove(item_key)
-            self._app_settings['disabled_items'] = di
-            _save_app_settings(self._app_settings)
-            for w in parent.winfo_children():
-                w.destroy()
-            self._build_mods_panel(parent)
-
-        def _add_mod_row(mn, target_frame):
-            """v0.1.26/27: Treeview-based mod row — native virtual rendering.
-            v0.1.41: вставляет на правильное алфавитное место.
-            """
-            mod_var = tk.BooleanVar(value=False)
-            child_var_list = []
-            tree = self._mods_tree
-            # v0.1.41: найти индекс для вставки по алфавиту
-            existing = [tree.item(i, 'text').strip().split('  ')[0].strip()
-                        for i in tree.get_children('')]
-            insert_idx = 'end'
-            for i, existing_mn in enumerate(existing):
-                if mn.lower() < existing_mn.lower():
-                    insert_idx = i
-                    break
-            # v0.1.27: вставляем parent row + placeholder child чтобы Treeview показал chevron ▶
-            tree.insert('', insert_idx, iid=mn,
-                        text=f'  {mn}  (…)',
-                        values=('☐', ''))
-            tree.insert(mn, 'end', iid=f'__loading_{mn}', text='  ⏳ загрузка...', values=(' ',))
-            _mod_row_refs.append([mn, None, None, None])
-            self._mods_data[mn] = {'var': mod_var, 'files': [], 'children': [], 'iid': mn}
-            # клик на колонке 'load' → toggle
-            def _on_click(event):
-                region = tree.identify('region', event.x, event.y)
-                if region != 'cell':
-                    return
-                col = tree.identify_column(event.x)
-                item = tree.identify_row(event.y)
-                if not item:
-                    return
-                if col == '#1':  # load
-                    if item in self._mods_data:
-                        # parent mod row
-                        d = self._mods_data[item]
-                        new_val = not d['var'].get()
-                        d['var'].set(new_val)
-                        tree.set(item, 'load', '☑' if new_val else '☐')
-                        # каскад на детей
-                        for c in tree.get_children(item):
-                            if c in self._mods_data.get('files', {}):
-                                cv = self._mods_data['files'][c]['var']
-                                cv.set(new_val)
-                                tree.set(c, 'load', '☑' if new_val else '☐')
-                    else:
-                        # file row: iid format 'mod/file'
-                        mn2, fn2 = item.rsplit('/', 1)
-                        file_data = self._mods_data.get('files', {}).get(item, {})
-                        if file_data:
-                            new_val = not file_data['var'].get()
-                            file_data['var'].set(new_val)
-                            tree.set(item, 'load', '☑' if new_val else '☐')
-                elif col == '#2':  # v0.1.37: off — toggle disabled
-                    self._toggle_disabled_item(item, tree)
-            tree.bind('<Button-1>', _on_click)
-            # v0.1.29: eager load — сразу сканируем и вставляем файлы в Treeview
-            # (lazy через <<TreeviewOpen>> ненадёжен — событие не всегда срабатывает)
-            def _eager_load(_mn=mn):
-                dbg_cat('load', f'_eager_load start: mod={_mn} unpacked={unpacked}')
-                try:
-                    _files = _get_mod_p3d_files(unpacked, _mn)
-                    self._mods_file_index[_mn] = [os.path.basename(f).lower() for f in _files]
-                except Exception as _e:
-                    dbg_cat('load', f'_eager_load error: {_e}')
-                    _files = []
-                dbg_cat('load', f'_eager_load scanned: mod={_mn} files_count={len(_files)}')
-                def _update():
-                    # удаляем placeholder если есть
-                    for c in list(self._mods_tree.get_children(_mn)):
-                        if c.startswith('__loading_'):
-                            self._mods_tree.delete(c)
-                    if _files:
-                        _build_children(_mn, _files)
-                        n = sum(1 for c in self._mods_tree.get_children(_mn)
-                                if not c.startswith('__loading_') and not c.startswith('__empty_'))
-                        self._mods_tree.item(_mn, text=f'  {_mn}  ({n})')
-                        _dbg(f'_eager_load inserted: mod={_mn} n={n}')
-                    else:
-                        # нет файлов — пустой placeholder
-                        if not self._mods_tree.get_children(_mn):
-                            self._mods_tree.insert(_mn, 'end', iid=f'__empty_{_mn}',
-                                                     text='  нет .p3d файлов',
-                                                     values=(' ',))
-                try: self.root.after(0, _update)
-                except Exception: pass
-            import threading as _th
-            _th.Thread(target=_eager_load, daemon=True).start()
-
-        for mod_name in active_mods:
-            # v0.1.39: если ВСЕ файлы мода disabled — добавляем мод в disabled_mods и пропускаем
-            try:
-                _mn_files = _get_mod_p3d_files(unpacked, mod_name)
-                if _mn_files:
-                    _all_disabled = all(
-                        f'{mod_name}/{os.path.basename(f)}' in
-                        self._app_settings.get('disabled_items', [])
-                        for f in _mn_files
-                    )
-                    if _all_disabled:
-                        dm = self._app_settings.get('disabled_mods', [])
-                        if mod_name not in dm:
-                            dm.append(mod_name)
-                            self._app_settings['disabled_mods'] = dm
-                            _save_app_settings(self._app_settings)
-                        continue
-            except Exception:
-                pass
-            _add_mod_row(mod_name, None)
-            # v0.1.20: spacer (теперь не нужен — Treeview имеет native padding)
-
-        def _on_mods_search(*_):
-            term = mods_search_var.get().lower().strip()
-            file_index = getattr(self, '_mods_file_index', {})
-            file_rows_map = getattr(self, '_mods_file_rows', {})
-            for _entry in _mod_row_refs:
-                _mn = _entry[0]
-                _mc = _entry[1]
-                _tf = _entry[2] if len(_entry) > 2 else None
-                _expand_lbl = _entry[3] if len(_entry) > 3 else None
-                # v3.1.7: матч по имени мода ИЛИ по любому файлу в индексе
-                mod_match = bool(term) and term in _mn.lower()
-                file_match = bool(term) and any(term in fn for fn in file_index.get(_mn, []))
-                match = not term or mod_match or file_match
-                try:
-                    if match:
-                        _mc.pack(fill=tk.X)
-                        # v3.1.7: разворачиваем ТОЛЬКО если свёрнут
-                        if term and file_match and _tf and _expand_lbl is not None:
-                            try:
-                                if _expand_lbl.cget('text') == '▶':
-                                    _tf()
-                            except Exception: pass
-                    else:
-                        _mc.pack_forget()
-                        continue  # мод скрыта — файлы внутри не трогаем
-                    # v3.1.7: фильтруем файлы внутри раскрытого мода
-                    if term:
-                        for fname, row in file_rows_map.get(_mn, []):
-                            try:
-                                if term in fname.lower():
-                                    row.pack(fill=tk.X)
-                                else:
-                                    row.pack_forget()
-                            except Exception: pass
-                    else:
-                        # пустой терм — показать все файлы
-                        for fname, row in file_rows_map.get(_mn, []):
-                            try: row.pack(fill=tk.X)
-                            except Exception: pass
-                except Exception:
-                    pass
-            canvas.update_idletasks()
-            canvas.configure(scrollregion=canvas.bbox('all'))
-
-        mods_search_var.trace_add('write', _on_mods_search)
-
-        # ── Секция "Выключено" ────────────────────────────────────────────────
-        dis_section_ref = [None]
-
-        def _rebuild_disabled_section():
-            """v0.1.38: Treeview с expandable — моды как parent rows, файлы как children.
-            Клик на chevron раскрывает/закрывает. Колонка 'on' (↩) включает обратно.
-            """
-            if dis_section_ref[0]:
-                try: dis_section_ref[0].destroy()
-                except Exception: pass
-            dis_now = self._app_settings.get('disabled_mods', [])
-            dis_items = self._app_settings.get('disabled_items', [])
-            items_by_mod = {}
-            for k in dis_items:
-                if '/' in k:
-                    mn, fn = k.split('/', 1)
-                    items_by_mod.setdefault(mn, []).append(fn)
-            # собираем моды: полностью disabled + частично disabled
-            # v0.1.41: всё сортируем по алфавиту (case-insensitive)
-            all_mods = sorted(set(dis_now) | set(items_by_mod.keys()), key=str.lower)
-            total_count = len(dis_now) + len(dis_items)
-
-            target = getattr(self, '_disabled_frame', None)
-            if target is None:
-                return
-            # destroy все старые children
-            for w in target.winfo_children():
-                w.destroy()
-
-            # Header
-            hdr_frame = tk.Frame(target, bg=T['bg_side'])
-            hdr_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(6, 2))
-            hdr_lbl = tk.Label(hdr_frame,
-                               text=f'Выключено ({total_count})',
-                               bg=T['bg_side'], fg=T['accent_bg'],  # v0.1.52
-                               font=(T['font_fam'], T['font_sz'] - 1, 'bold'))
-            hdr_lbl.pack(side=tk.LEFT)
-
-            # Search box
-            _dis_search_var = tk.StringVar(value='')
-            srch = tk.Frame(target, bg=T['bg_side'])
-            srch.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(0, 4))
-            tk.Label(srch, text='🔍', bg=T['bg_side'], fg=T.get('fg_label', T['fg_text']),  # v0.1.46
-                     font=(T['font_fam'], T['font_sz'])).pack(side=tk.LEFT)
-            tk.Entry(srch, textvariable=_dis_search_var,
-                     bg=T.get('bg_widget', '#1f2235'), fg=T['fg_text'],
-                     insertbackground=T['fg_text'], relief='flat',
-                     font=(T['font_fam'], T['font_sz'] - 1)
-                     ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
-
-            if total_count == 0:
-                empty = tk.Label(target, text='  нет выключенных модов',
-                                 bg=T['bg_side'], fg=T['fg_muted'],
-                                 font=(T['font_fam'], T['font_sz'] - 2))
-                empty.pack(anchor='w', padx=12)
-                return
-
-            # v0.1.38: Treeview для collapsible disabled items
-            import tkinter.ttk as _ttk
-            dis_tree = _ttk.Treeview(target, columns=('on',), show='tree headings',
-                                     selectmode='browse', height=8, takefocus=0)
-            dis_tree.heading('#0', text='Мод / Файл', anchor='w')
-            dis_tree.heading('on', text='↩')
-            dis_tree.column('#0', width=180, anchor='w', stretch=True)
-            dis_tree.column('on', width=32, anchor='center', stretch=False)
-            dis_tree.column('#0', minwidth=120)
-            dis_tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
-            # стиль под bg_side (аналогично основному Treeview)
-            try:
-                _ts = _ttk.Style()
-                _ts.theme_use('clam')
-                _ts.configure('Treeview',
-                    background=T.get('bg_side', '#131520'),
-                    foreground=T.get('fg_muted', '#6b7280'),
-                    fieldbackground=T.get('bg_side', '#131520'),
-                    borderwidth=0, rowheight=20)
-                _ts.configure('Treeview.Heading',
-                    background=T.get('bg_widget', '#1d1f2e'),
-                    foreground=T.get('fg_label', '#9ca0b0'),
-                    relief='flat')
-            except Exception:
-                pass
-            dis_tree.bind('<MouseWheel>',
-                lambda e: dis_tree.yview_scroll(-1*(e.delta//120) if e.delta else -1, 'units'))
-
-            # fill: parent mods (closed by default), files (children)
-            def _dis_click(event):
-                col = dis_tree.identify_column(event.x)
-                item = dis_tree.identify_row(event.y)
-                if not item or col != '#1':
-                    return
-                if item.startswith('__file__'):
-                    # file row: iid = '__file__mod/file'
-                    parts = item.replace('__file__', '', 1).split('/', 1)
-                    if len(parts) == 2:
-                        # v0.1.40: чистый enable (без полного rebuild → нет дублей)
-                        self._enable_item_clean(parts[0], parts[1])
-                else:
-                    # mod row: iid = mod_name
-                    # v0.1.40: чистый enable (без полного rebuild → нет дублей)
-                    self._enable_mod_clean(item)
-
-            dis_tree.bind('<Button-1>', _dis_click)
-
-            # fill rows
-            for mn in all_mods:
-                count = len(items_by_mod.get(mn, [])) if mn not in dis_now else 0
-                label = f'  {mn}  ({count})' if count else f'  {mn}'
-                dis_tree.insert('', 'end', iid=mn, text=label, values=('↩',))
-                if mn in items_by_mod:
-                    # добавляем файлы как children
-                    for fn in sorted(items_by_mod[mn]):
-                        dis_tree.insert(mn, 'end', iid=f'__file__{mn}/{fn}',
-                                        text=f'      {fn}', values=('↩',))
-
-            # search filter — раскрывает parents с совпадением, прячет остальные
-            def _on_dis_search(*_):
-                term = _dis_search_var.get().lower().strip()
-                for mn in all_mods:
-                    try:
-                        if not term or term in mn.lower():
-                            dis_tree.reattach(mn, '', 'end')
-                            if mn in items_by_mod:
-                                for fn in sorted(items_by_mod[mn]):
-                                    dis_tree.reattach(f'__file__{mn}/{fn}', mn, 'end')
-                        else:
-                            dis_tree.detach(mn)
-                    except Exception:
-                        pass
-            _dis_search_var.trace_add('write', _on_dis_search)
-
-            dis_section_ref[0] = dis_tree
-            # v0.1.45: сохранить reference для _refresh_treeview_styles
-            self._disabled_tree = dis_tree
-
-        _rebuild_disabled_section()
-        # v0.1.37: сохранить ссылку для toggle через клик по ⊘ столбцу
-        self._rebuild_disabled_section_ref = _rebuild_disabled_section
-
-        # ── Кнопки действий ──────────────────────────────────────────────────
-        btn_frame = tk.Frame(getattr(self, '_footer_frame', parent), bg=T['bg_side'])
-        btn_frame.pack(fill=tk.X, padx=8, pady=(2, 4))
-
-        def _load_selected():
-            dbg_cat('load', '_load_selected: CLICKED')
-            try:
-                paths = self._mods_collect_selected()
-            except Exception as _e:
-                import traceback as _tb
-                dbg_cat('load', f'_load_selected EXCEPTION: {_e}')
-                dbg_cat('load', _tb.format_exc())
-                self._status(f'Ошибка сбора: {_e}', '#f38ba8')
-                return
-            dbg_cat('load', f'_load_selected: paths count={len(paths)} sample={paths[:2]}')
-            if not paths:
-                self._status('Выберите модели для загрузки', '#f9e2af')
-                return
-            # v0.0.5: single-file subprocess + semaphore (max 3 параллельно)
-            self._load_paths_parallel(paths, max_concurrent=3)
-
-        def _open_blender():
-            paths = self._mods_collect_selected()
-            if not paths:
-                self._status('Выберите модели для Blender', '#f9e2af')
-                return
-            import threading as _th
-            _th.Thread(target=self._export_to_blender, args=(paths,), daemon=True).start()
-
-        tk.Button(btn_frame, text='👁 Загрузить', relief='flat',
-                  bg=T['btn_bg'], fg=T['btn_fg'],
-                  font=(T['font_fam'], T['font_sz'] - 1), padx=6, pady=3,
-                  command=_load_selected).pack(side=tk.LEFT, padx=(0, 4))
-
-        tk.Button(btn_frame, text='🎨 Blender', relief='flat',
-                  bg=T['btn_bg'], fg=T['btn_fg'],
-                  font=(T['font_fam'], T['font_sz'] - 1), padx=6, pady=3,
-                  command=_open_blender).pack(side=tk.LEFT)
-
+        ttk.Button(loaded_parent, text='В Blender', command=export_loaded).pack(anchor='e', padx=8, pady=4)
         # ── Список загруженных моделей (скроллируемый холст) ─────────────────────
         tk.Frame(loaded_parent, bg=T['bg_sep'], height=1).pack(fill=tk.X, padx=8, pady=(4, 0))
         tk.Label(loaded_parent, text='Загружено:',
@@ -9840,224 +9727,6 @@ class App:
         loaded_canvas.bind('<Leave>', lambda e: loaded_canvas.unbind_all('<MouseWheel>'))
 
         self._update_models_panel()
-
-    def _mods_collect_selected(self):
-        """Собирает список выбранных p3d путей из mods_data['files'], исключая disabled_items и уже загруженные.
-        v0.1.31b: post-Treeview структура — все файлы в self._mods_data['files']={iid: {var, path, mod, fname}}.
-        """
-        paths = []
-        disabled_set = set(self._app_settings.get('disabled_items', []))
-        loaded_paths = {
-            state['path'] for state in self._models.values()
-            if state.get('path') and state.get('status') in ('ready', 'loading')
-        }
-        files_map = getattr(self, '_mods_data', {}).get('files', {}) or {}
-        for iid, fdata in files_map.items():
-            var = fdata.get('var')
-            fpath = fdata.get('path')
-            fname = fdata.get('fname')
-            mod = fdata.get('mod')
-            if not (var and fpath and fname and mod):
-                continue
-            item_key = f'{mod}/{fname}'
-            if item_key in disabled_set:
-                continue
-            if fpath in loaded_paths:
-                continue
-            if var.get():
-                paths.append(fpath)
-        return paths
-
-    def _enable_mod_clean(self, mn):
-        """v0.1.40: чистый enable мода (без полного rebuild → нет дублей кнопок/секций)."""
-        try:
-            d = self._app_settings.get('disabled_mods', [])
-            if mn in d:
-                d.remove(mn)
-            self._app_settings['disabled_mods'] = d
-            di = self._app_settings.get('disabled_items', [])
-            di = [k for k in di if not k.startswith(f'{mn}/')]
-            self._app_settings['disabled_items'] = di
-            _save_app_settings(self._app_settings)
-            # восстановить parent row если его нет
-            if mn not in self._mods_data or mn not in self._mods_tree.get_children(''):
-                self._add_mod_row_recover(mn, self._mods_tree)
-            # rebuild disabled section
-            if hasattr(self, '_rebuild_disabled_section_ref') and self._rebuild_disabled_section_ref:
-                self._rebuild_disabled_section_ref()
-        except Exception as _e:
-            dbg_cat('load', f'_enable_mod_clean error: {_e}')
-
-    def _enable_item_clean(self, mod_name, file_name):
-        """v0.1.40: чистый enable отдельного файла (без полного rebuild)."""
-        try:
-            item_key = f'{mod_name}/{file_name}'
-            di = self._app_settings.get('disabled_items', [])
-            if item_key in di:
-                di.remove(item_key)
-            self._app_settings['disabled_items'] = di
-            _save_app_settings(self._app_settings)
-            # если mod row ещё не в Treeview (был полностью disabled) — восстановить
-            if mod_name not in self._mods_data or mod_name not in self._mods_tree.get_children(''):
-                self._add_mod_row_recover(mod_name, self._mods_tree)
-            else:
-                # иначе просто добавить файл row обратно
-                try:
-                    if not self._mods_tree.exists(item_key):
-                        unpacked = getattr(self, '_mods_unpacked', None)
-                        if unpacked:
-                            fpath = os.path.join(unpacked, mod_name, file_name)
-                            child_var = tk.BooleanVar(value=False)
-                            self._mods_tree.insert(mod_name, 'end', iid=item_key,
-                                text=f'      {file_name}', values=('☐', ''))
-                            self._mods_data.setdefault('files', {})
-                            self._mods_data['files'][item_key] = {
-                                'var': child_var, 'path': fpath, 'mod': mod_name, 'fname': file_name
-                            }
-                except Exception as _ie:
-                    dbg_cat('load', f'_enable_item_clean reinsert error: {_ie}')
-            # rebuild disabled section
-            if hasattr(self, '_rebuild_disabled_section_ref') and self._rebuild_disabled_section_ref:
-                self._rebuild_disabled_section_ref()
-        except Exception as _e:
-            dbg_cat('load', f'_enable_item_clean error: {_e}')
-
-    def _add_mod_row_recover(self, mn, tree):
-        """v0.1.40: восстановить parent row при enable (после disable через ⛔ клик).
-        v0.1.41: вставляет на правильное алфавитное место (НЕ в конец).
-        """
-        try:
-            mod_var = tk.BooleanVar(value=False)
-            self._mods_data[mn] = {'var': mod_var, 'files': [], 'children': [], 'iid': mn}
-            # v0.1.41: найти индекс для вставки по алфавиту
-            existing = [tree.item(i, 'text').strip().split('  ')[0].strip()
-                        for i in tree.get_children('')]
-            insert_idx = 'end'
-            for i, existing_mn in enumerate(existing):
-                if mn.lower() < existing_mn.lower():
-                    insert_idx = i
-                    break
-            tree.insert('', insert_idx, iid=mn,
-                        text=f'  {mn}  (…)',
-                        values=('☐', ''))
-            tree.insert(mn, 'end', iid=f'__loading_{mn}',
-                        text='  ⏳ загрузка...', values=(' ',))
-            # запустить eager_load для восстановления файлов
-            unpacked = getattr(self, '_mods_unpacked', None)
-            if unpacked:
-                import threading as _th
-                def _recover_files():
-                    try:
-                        _files = _get_mod_p3d_files(unpacked, mn)
-                        self._mods_file_index[mn] = [os.path.basename(f).lower() for f in _files]
-                        disabled_set = set(self._app_settings.get('disabled_items', []))
-                        # вставить только НЕ disabled файлы
-                        for fpath in _files[:300]:
-                            fname = os.path.basename(fpath)
-                            item_key = f'{mn}/{fname}'
-                            if item_key in disabled_set:
-                                continue
-                            def _do_insert(_mn=mn, _fp=fpath, _fn=fname, _ik=item_key):
-                                if _mn not in self._mods_tree.get_children(''):
-                                    return  # пользователь успел выключить обратно
-                                child_var = tk.BooleanVar(value=False)
-                                self._mods_tree.insert(_mn, 'end', iid=_ik,
-                                    text=f'      {_fn}', values=('☐', ''))
-                                self._mods_data.setdefault('files', {})
-                                self._mods_data['files'][_ik] = {
-                                    'var': child_var, 'path': _fp, 'mod': _mn, 'fname': _fn
-                                }
-                            self.root.after(0, _do_insert)
-                    except Exception as _e:
-                        dbg_cat('load', f'_add_mod_row_recover error: {_e}')
-                _th.Thread(target=_recover_files, daemon=True).start()
-        except Exception as _e:
-            dbg_cat('load', f'_add_mod_row_recover top error: {_e}')
-
-    def _toggle_disabled_item(self, item_iid, tree):
-        """v0.1.37: toggle disabled из Treeview по клику на ⊘ столбец.
-        item_iid = mod_name (parent) ИЛИ 'mod_name/file_name' (file row).
-        Toggle disabled_items / disabled_mods, обновить визуал (⊘/пусто), пересобрать _disabled_frame.
-        """
-        disabled_set = set(self._app_settings.get('disabled_items', []))
-        disabled_mods_set = set(self._app_settings.get('disabled_mods', []))
-
-        def _set_visual(iid, disabled):
-            try:
-                tree.set(iid, 'off', '⛔' if disabled else '')
-                tag = 'disabled' if disabled else ''
-                existing = tree.item(iid, 'tags')
-                if isinstance(existing, (list, tuple)):
-                    existing = list(existing)
-                else:
-                    existing = [existing] if existing else []
-                if tag and tag not in existing:
-                    existing.append(tag)
-                if not tag and 'disabled' in existing:
-                    existing.remove('disabled')
-                tree.item(iid, tags=tuple(existing))
-            except Exception:
-                pass
-
-        if item_iid in self._mods_data:
-            # parent mod row — toggle all files of this mod
-            mn = item_iid
-            children = [c for c in tree.get_children(mn)
-                        if not c.startswith('__loading_') and not c.startswith('__empty_')]
-            if mn in disabled_mods_set:
-                # включить обратно
-                disabled_mods_set.discard(mn)
-                new_disabled = False
-            else:
-                # выключить: добавляем mod + все его файлы
-                disabled_mods_set.add(mn)
-                new_disabled = True
-                for c in children:
-                    fname = c.split('/', 1)[1] if '/' in c else c
-                    disabled_set.add(f'{mn}/{fname}')
-            self._app_settings['disabled_mods'] = list(disabled_mods_set)
-            self._app_settings['disabled_items'] = list(disabled_set)
-            _save_app_settings(self._app_settings)
-            _set_visual(mn, new_disabled)
-            for c in children:
-                _set_visual(c, new_disabled)
-            # v0.1.40: удалить/восстановить parent row из основного Treeview
-            try:
-                if new_disabled:
-                    tree.delete(mn)
-                    if mn in self._mods_data:
-                        del self._mods_data[mn]
-                else:
-                    self._add_mod_row_recover(mn, tree)  # восстановить parent row
-            except Exception as _e:
-                dbg_cat('load', f'_toggle_disabled_item parent row delete error: {_e}')
-        else:
-            # file row
-            file_data = self._mods_data.get('files', {}).get(item_iid, {})
-            if not file_data:
-                return
-            if item_iid in disabled_set:
-                disabled_set.discard(item_iid)
-                new_disabled = False
-            else:
-                disabled_set.add(item_iid)
-                new_disabled = True
-            self._app_settings['disabled_items'] = list(disabled_set)
-            _save_app_settings(self._app_settings)
-            _set_visual(item_iid, new_disabled)
-            # v0.1.40: если отключили файл — удалить его row из основного Treeview
-            if new_disabled:
-                try:
-                    tree.detach(item_iid)
-                except Exception:
-                    pass
-
-        # Пересобрать секцию "Выключено" в sidebar
-        try:
-            if hasattr(self, '_rebuild_disabled_section_ref') and self._rebuild_disabled_section_ref:
-                self._rebuild_disabled_section_ref()
-        except Exception as _e:
-            dbg_cat('load', f'_toggle_disabled_item rebuild error: {_e}')
 
     def _build_blender_panel(self, parent):
         """Панель выбора моделей для экспорта в Blender."""
@@ -10115,7 +9784,7 @@ class App:
         def _open_blender():
             paths = self._blender_collect_paths(mode_var.get(), check_vars, unpacked)
             import threading as _th
-            _th.Thread(target=self._export_to_blender, args=(paths,), daemon=True).start()
+            self._export_to_blender(paths)
 
         tk.Button(parent, text='🎨  Открыть в Blender', relief='flat',
                   bg=T['btn_bg'], fg=T['btn_fg'],
@@ -10284,6 +9953,9 @@ class App:
         if p: self._load_rvmat(p)
 
     def _clear_all_tex(self):
+        model = self._models.get(self._active_idx)
+        if model is not None:
+            model['_manual_textures'] = {'diff': None, 'normal': None}
         if USE_GL:
             self.viewport.clear_texture()
             self.viewport.clear_normal()
@@ -10358,11 +10030,6 @@ class App:
         prev_active_idx = self._active_idx
         self._active_idx = idx
         self._restore_model_state(state)
-        # v2.7.3: lazy resolve textures (silent load — текстуры применяются только при переключении)
-        try:
-            self._resolve_textures_for(idx)
-        except Exception as _tex_e:
-            _dbg(f'_resolve_textures_for on switch failed: {_tex_e}')
         # Обновить GL
         if USE_GL and self.pts:
             self.viewport.pan_x = 0.0
@@ -10371,31 +10038,13 @@ class App:
             _prx = (self._raw_model or {}).get('proxies', [])
             self.viewport.proxies = _prx
             self._current_p3d_path = state.get('path', '')
-            if _prx:
-                # Cancel any pending delayed load
-                if hasattr(self, '_proxy_load_after'):
-                    try: self.root.after_cancel(self._proxy_load_after)
-                    except Exception: pass
-                    del self._proxy_load_after
-                # Check if all proxy files already exist locally
-                _already_local = all(
-                    os.path.isfile(os.path.join(PROXIES_DIR, _proxy_basename_normalize(p.get('name', ''))))
-                    for p in _prx if p.get('name')
-                )
-                if _already_local:
-                    self._load_proxy_meshes_to_viewport(_prx)
-                else:
-                    self._auto_copy_proxies(
-                        _prx,
-                        on_done=lambda p=list(_prx): self._load_proxy_meshes_to_viewport(p)
-                    )
-                self.viewport.selected_proxy = -1
-                self.viewport.on_proxy_select = self._on_viewport_proxy_select
-                self.viewport.on_proxy_transform = self._on_proxy_transform_live
-            else:
-                # v3.1.8: нет прокси — clear state, не вызываем тяжёлые методы
-                self.viewport.proxies = []
-                self.viewport.selected_proxy = -1
+            self.viewport.proxy_meshes = {}
+            self._selected_proxy_idx = -1
+            self._show_proxy_edit(-1)
+            self.viewport.selected_proxy = -1
+            self.viewport.on_proxy_select = self._on_viewport_proxy_select
+            self.viewport.on_proxy_transform = self._on_proxy_transform_live
+            self._load_proxy_meshes_to_viewport(_prx)
             self._update_proxy_list()
             try:
                 _dbg(f'load_mesh: pts={len(self.pts or [])} tris={len(self.tris or [])}')
@@ -10406,32 +10055,14 @@ class App:
                     _dbg(f'load_mesh RUN: idx={idx} pts={len(self.pts or [])}')
                 else:
                     _dbg(f'load_mesh SKIPPED: idx={idx} already loaded')
-                # v3.1.8: skip _recompute_mats если switch на ту же модель — экономит 100-500ms
-                if prev_active_idx != idx:
-                    self._recompute_mats(
-                        split=self._cur_split, split2=self._cur_split2,
-                        swap=self._cur_swap, uv_limit=self._cur_uv_limit,
-                        edge_mult=self._cur_edge_mult)
-                else:
-                    _dbg(f'_recompute_mats SKIPPED: same model idx={idx}')
-                # v2.3: после загрузки меша — накатить текстуры ИЗ КЭША ЭТОЙ МОДЕЛИ,
-                # а не из текущего _auto_tex (который мог быть про другую модель).
-                # Это решает баг "перезаписалась текстура активной модели".
-                # v3.1.8: skip bind если уже забиндено для этой модели + textures populated
-                state_obj = self._models.get(idx, {})
-                tex_populated = bool(state_obj.get('tex_data', {}).get('populated'))
-                tex_bound = (getattr(self.viewport, '_tex_bound_for_idx', None) == idx)
-                if not (tex_populated and tex_bound):
-                    if self.viewport._pending_mesh is not None:
-                        _cf = self.current_file
-                        _idx = idx
-                        self.viewport._pending_mesh_cb = lambda: self._bind_textures_for_model(_idx)
-                    else:
-                        self._bind_textures_for_model(idx)
-                    if tex_populated:
-                        self.viewport._tex_bound_for_idx = idx
-                else:
-                    _dbg(f'_bind_textures_for_model SKIPPED: idx={idx} already bound')
+                if not state.get('_layout_ready'):
+                    if not (self._raw_model or {}).get('exact_materials'):
+                        self._recompute_mats(
+                            splits=self._cur_splits or None, split=self._cur_split,
+                            split2=self._cur_split2, swap=self._cur_swap,
+                            uv_limit=self._cur_uv_limit, edge_mult=self._cur_edge_mult)
+                    state['_layout_ready'] = True
+                self._resolve_textures_for(idx)
             except Exception as _gl_e:
                 _dbg(f'load_mesh ERROR: {_gl_e}')
         else:
@@ -10445,7 +10076,9 @@ class App:
             f'UV:            {len(self.uvs or [])}\n'
             f'Материалы:     {n}'))
         self._update_mat_panel()
-        self._update_models_panel()
+        if not self._repaint_model_selection(prev_active_idx, idx):
+            self._update_models_panel()
+        self._sync_workspace()
         self._status(f'Активна: {os.path.basename(self.current_file)}', '#a6e3a1')
 
     def _close_model(self, idx):
@@ -10457,6 +10090,8 @@ class App:
         try:
             was_active = (self._active_idx == idx)
             del self._models[idx]
+            self._scene_positions.pop(idx, None)
+            self._scene_vectors = {key: value for key, value in self._scene_vectors.items() if key[0] != idx}
             _dbg(f'_close_model: deleted {idx}, was_active={was_active}, models now={list(self._models.keys())}')
             if was_active:
                 _dbg(f'_close_model: clearing active state...')
@@ -10500,13 +10135,15 @@ class App:
                 _dbg(f'_close_model: _do_update_models_panel OK')
             except Exception as _up_e:
                 _dbg(f'_close_model: _do_update_models_panel ERROR: {_up_e}')
+            self._sync_workspace()
             _dbg(f'_close_model END')
         except Exception as _e:
             _dbg(f'_close_model FATAL ERROR: {_e}')
             try:
                 import traceback as _tb
                 _dbg(_tb.format_exc())
-            except Exception: pass
+            except Exception:
+                pass
 
     def _show_auto_tune_popup(self, message: str):
         """v3.1.6: показать popup с результатом Auto-Tune."""
@@ -10534,6 +10171,23 @@ class App:
             _dbg(f'_show_auto_tune_popup error: {_e}')
             # Фолбек — status bar
             self._status(message.replace('\n', ' | ')[:200], '#89b4fa')
+
+    def _repaint_model_selection(self, previous, current):
+        """Only recolor rows when the loaded model list has not changed."""
+        rows = getattr(self, '_model_rows', {})
+        if current not in rows:
+            return False
+        colors = self._T()
+        for idx in {previous, current} & rows.keys():
+            active = idx == current
+            bg = colors['accent_bg'] if active else colors['bg_side']
+            entry = rows[idx]
+            if not entry['row'].winfo_exists():
+                return False
+            entry['row'].configure(bg=bg)
+            entry['label'].configure(bg=bg, fg=colors['accent_fg'] if active else colors['fg_text'])
+            entry['close_btn'].configure(bg=bg)
+        return True
 
     def _update_models_panel(self):
         """v2.7: показывает ready модели в основном меню.
@@ -11215,10 +10869,11 @@ class App:
             'out_prefix': out_prefix,
         }
         try:
-            # Не передаём __file__ — PyInstaller frozen mode сам знает entry script.
-            # Передаём только --p3d-subproc. Это работает и для python.exe, и для EXE.
+            command = [sys.executable]
+            if not getattr(sys, 'frozen', False):
+                command.append(os.path.abspath(__file__))
             proc = subprocess.Popen(
-                [sys.executable, '--p3d-subproc'],
+                [*command, '--p3d-subproc'],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -11477,6 +11132,8 @@ class App:
                 'face_map':   extra.get('face_map', []),
                 'mat_list':   extra.get('mat_list', mat_paths),
                 'face_mats':  extra.get('face_mats', []),
+                'exact_materials': extra.get('exact_materials', False),
+                'surface_textures': extra.get('surface_textures', {}),
                 'base_limit': extra.get('base_limit', 1.0),
                 'robust_limit': extra.get('robust_limit', extra.get('base_limit', 1.0)),  # v2.8: подхватываем из extra
                 # v2.8 BUGFIX: раньше тут было tris_t (184 отфильтрованных), из-за чего
@@ -11564,6 +11221,8 @@ class App:
                 self._switch_to_model(idx)
             else:
                 self._update_models_panel()
+                if self._scene_mode:
+                    self._sync_workspace()
 
         except Exception as e:
             _dbg(f'_load_p3d_apply failed: {e}')
@@ -11623,137 +11282,80 @@ class App:
 
     # ── Авто-загрузка текстур по материалам ──────────────────────────────────
 
-    def _build_paa_index(self, p3d_path):
-        """Словарь {имя_файла_lower: абс_путь} для всех PAA рядом с p3d_path.
-        Результат кэшируется по mtime корневой папки — повторные загрузки мгновенны."""
-        p3d_dir = os.path.dirname(os.path.abspath(p3d_path))
-
-        scan_roots = []
-        cur = p3d_dir
+    def _model_asset_indexes(self, p3d_path):
+        directory = os.path.dirname(os.path.abspath(p3d_path))
+        workspace = getattr(self, '_mod_workspaces', {}).get(p3d_path)
+        boundary = None
+        if workspace:
+            archive_cache = os.path.abspath(workspace.cache)
+            try:
+                relative = os.path.relpath(directory, archive_cache)
+                if relative != '.' and relative.split(os.sep)[0] != '..':
+                    boundary = os.path.join(archive_cache, relative.split(os.sep)[0])
+            except ValueError:
+                pass
+        roots = []
         for _ in range(5):
-            if cur not in scan_roots:
-                scan_roots.append(cur)
-            parent = os.path.dirname(cur)
-            if parent == cur: break
-            cur = parent
-
-        # Ключ кэша: пути + mtime каждой корневой папки
-        mtime_parts = []
-        for r in scan_roots:
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
             try:
-                mtime_parts.append(f'{r}:{int(os.stat(r).st_mtime_ns)}')
-            except Exception:
-                mtime_parts.append(r)
-        scan_key = '|'.join(mtime_parts)
-        cache_p  = _paa_index_cache_path(scan_key)
-
-        if os.path.exists(cache_p):
-            try:
-                with open(cache_p, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except Exception:
+                roots.append((directory, os.stat(directory).st_mtime_ns))
+            except OSError:
                 pass
+            if directory == boundary:
+                break
+            directory = parent
+        return _index_model_assets(tuple(roots))
 
-        # Сканируем файловую систему
-        index = {}
-        for root_dir in scan_roots:
-            try:
-                for dirpath, dirnames, filenames in os.walk(root_dir):
-                    rel   = os.path.relpath(dirpath, root_dir)
-                    depth = 0 if rel == '.' else len(rel.split(os.sep))
-                    if depth >= 4:
-                        dirnames.clear(); continue
-                    for fn in filenames:
-                        if fn.lower().endswith('.paa'):
-                            key = fn.lower()
-                            if key not in index:
-                                index[key] = os.path.join(dirpath, fn)
-            except PermissionError:
-                pass
-
-        try:
-            with open(cache_p, 'w', encoding='utf-8') as f:
-                json.dump(index, f)
-        except Exception:
-            pass
-        return index
+    def _build_paa_index(self, p3d_path):
+        return self._model_asset_indexes(p3d_path)[0]
 
     def _build_rvmat_index(self, p3d_path):
-        """То же самое что _build_paa_index, но для .rvmat файлов."""
-        index = {}
-        p3d_dir = os.path.dirname(os.path.abspath(p3d_path))
-        scan_roots = set()
-        cur = p3d_dir
-        for _ in range(5):
-            scan_roots.add(cur)
-            parent = os.path.dirname(cur)
-            if parent == cur: break
-            cur = parent
-        for root_dir in scan_roots:
-            try:
-                for dirpath, dirnames, filenames in os.walk(root_dir):
-                    rel = os.path.relpath(dirpath, root_dir)
-                    depth = 0 if rel == '.' else len(rel.split(os.sep))
-                    if depth >= 4:
-                        dirnames.clear(); continue
-                    for fn in filenames:
-                        if fn.lower().endswith('.rvmat'):
-                            key = fn.lower()
-                            if key not in index:
-                                index[key] = os.path.join(dirpath, fn)
-            except PermissionError:
-                pass
-        return index
+        return self._model_asset_indexes(p3d_path)[1]
 
-    def _resolve_group_tex(self, paa_index, rvmat_index, ref_path, mat_path):
-        """Найти (diff_path, nrm_path) для одной группы.
-        Стратегия:
-          1. Если mat_path — RVMAT → распарсить → найти диффуз+нормаль по индексу
-          2. Если mat_path — PAA  → найти по индексу (basename)
-          3. Нормаль: замена _co → _nohq в индексе
-        """
-        if not mat_path or not mat_path.strip():
-            return None, None
-        mat_path = mat_path.replace('\\', os.sep).replace('/', os.sep)
-        ext = os.path.splitext(mat_path)[1].lower()
-        diff = nrm = None
-        try:
-            if ext == '.rvmat':
-                # Поиск RVMAT: 1) прямой путь  2) rvmat_index по имени  3) find_texture_near
-                rvmat_name = os.path.basename(mat_path).lower()
-                if os.path.isfile(mat_path):
-                    rvmat = mat_path
-                elif rvmat_name in rvmat_index:
-                    rvmat = rvmat_index[rvmat_name]
-                else:
-                    rvmat = find_texture_near(ref_path, mat_path)
-                if rvmat and os.path.isfile(rvmat):
-                    parsed = parse_rvmat(rvmat)
-                    if 'diffuse' in parsed:
-                        dp = os.path.basename(
-                            parsed['diffuse'].replace('\\', os.sep)).lower()
-                        diff = paa_index.get(dp)
-                        if not diff:
-                            diff = find_texture_near(rvmat, parsed['diffuse'])
-                    if 'normal' in parsed:
-                        np_ = os.path.basename(
-                            parsed['normal'].replace('\\', os.sep)).lower()
-                        nrm = paa_index.get(np_)
-                        if not nrm:
-                            nrm = find_texture_near(rvmat, parsed['normal'])
-            elif ext == '.paa':
-                basename = os.path.basename(mat_path).lower()
-                diff = paa_index.get(basename)
-                if not diff:
-                    diff = (mat_path if os.path.isfile(mat_path)
-                            else find_texture_near(ref_path, mat_path))
-                if diff:
-                    nrm_name = basename.replace('_co.paa', '_nohq.paa')
-                    if nrm_name != basename:
-                        nrm = paa_index.get(nrm_name)
-        except Exception:
-            pass
-        return diff, nrm
+    def _resolve_group_tex(self, paa_index, rvmat_index, ref_path, mat_path, direct_texture=''):
+        workspace = getattr(self, '_mod_workspaces', {}).get(ref_path)
+
+        def from_workspace(source, reference):
+            if source is not None:
+                try:
+                    return source.resolve_texture_asset(reference)
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    _dbg(f'asset {reference}: {exc}')
+            return None
+
+        def asset(reference, index):
+            if not reference:
+                return None
+            if reference.startswith('#'):
+                return reference if _solid_paa(reference) is not None else None
+            if os.path.isabs(reference) and os.path.isfile(reference):
+                return reference
+            result = from_workspace(workspace, reference) or _indexed_asset(index, reference)
+            if not result and not workspace and normalized(reference).startswith('dz/'):
+                result = from_workspace(_vanilla_texture_workspace(os.path.join(_CACHE_DIR, 'mod-workspaces')),
+                                        reference)
+            return result
+
+        ext = os.path.splitext(mat_path)[1].casefold()
+        if not direct_texture and (ext in ('.paa', '.pac') or mat_path.startswith('#')):
+            direct_texture = mat_path
+        direct = asset(direct_texture, paa_index)
+        normal = material_diff = None
+        if ext == '.rvmat':
+            material = asset(mat_path, rvmat_index)
+            if material:
+                try:
+                    parsed = parse_rvmat(material)
+                    if not direct_texture:
+                        material_diff = asset(parsed.get('diffuse'), paa_index)
+                    normal = asset(parsed.get('normal'), paa_index)
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    _dbg(f'material {mat_path}: {exc}')
+        if not normal and direct_texture.casefold().endswith('_co.paa'):
+            normal = asset(direct_texture[:-7] + '_nohq.paa', paa_index)
+        return direct or material_diff, normal
 
     def _auto_tex(self, p3d_path, tex_hint, mat_groups):
         """Legacy wrapper — оставлен для совместимости.
@@ -11765,184 +11367,112 @@ class App:
             self._resolve_textures_for(self._active_idx)
 
     def _resolve_textures_for(self, idx):
-        """v2.3: разрешает текстуры для модели idx, КЭШИРУЕТ в _models[idx]['tex_data'],
-        и (если модель активна) пушит в viewport.
-
-        Структура tex_data:
-          {
-            'group_paths': {gi: {'diff': path|None, 'nrm': path|None}},
-            'decoded_diff': {path: rgba_or_None},
-            'decoded_nrm':  {path: rgba_or_None},
-            'fb_diff': rgba_or_None, 'fb_nrm': rgba_or_None,
-            'paa_index_size': int,
-          }
-
-        Это позволяет при _switch_to_model(idx) восстановить текстуры из кэша
-        без повторного парсинга PAA-файлов и без перезаписи текстур другой модели.
-        """
-        if not USE_GL: return
-        if idx not in self._models:
+        """Schedule disk I/O off the UI thread; bind only to the current mesh."""
+        state = self._models.get(idx)
+        if not USE_GL or not state or state.get('status') != 'ready':
             return
-        state = self._models[idx]
-        if state.get('status') != 'ready':
+        materials = tuple(dict.fromkeys(path for path, _ in state['mat_groups']))
+        cache_key = _surface_cache_key(materials, state.get('tex_hint', ''), state.get('raw') or {})
+        if state.get('tex_data', {}).get('key') == cache_key:
+            self._bind_textures_for_model(idx)
             return
-        if state.get('tex_data', {}).get('populated'):
-            # Уже разрешены — сразу пушим в viewport если активна
+        pending = state.get('_texture_job')
+        if pending and pending[0] == cache_key:
+            return
+        if not hasattr(self, '_texture_executor'):
+            self._texture_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='textures')
+        if pending:
+            pending[1].cancel()
+        future = self._texture_executor.submit(self._prepare_model_textures, state['path'], cache_key)
+        job = state['_texture_job'] = (cache_key, future)
+
+        def apply():
+            if self._models.get(idx) is not state or state.get('_texture_job') is not job:
+                return
+            if not future.done():
+                self.root.after(25, apply)
+                return
+            state.pop('_texture_job', None)
+            try:
+                state['tex_data'] = future.result()
+            except Exception as exc:
+                _dbg(f'textures for {state["path"]}: {exc}')
+                return
             if idx == self._active_idx:
                 self._bind_textures_for_model(idx)
-            return
 
-        p3d_path   = state['path']
-        mat_groups = state['mat_groups']
-        tex_hint   = state.get('tex_hint', '')
+        self.root.after(25, apply)
 
-        # v2.7.3: UI feedback
-        self._status(f'Разрешение текстур: {os.path.basename(p3d_path)}...', '#f9e2af')
-        self.root.update_idletasks()
-
-        paa_index   = self._build_paa_index(p3d_path)
-        rvmat_index = self._build_rvmat_index(p3d_path)
-        # v2.7.5: BUGFIX — ранний return удалял DEAD CODE и не давал populated=True.
-        # Теперь код продолжается и populate=True ставится в конце.
-
-        # ── Шаг 1: разрешаем пути для всех групп ─────────────────────────────
-        group_paths = {}  # gi -> {'diff': path|None, 'nrm': path|None}
-        tasks = {}        # path -> set of kinds ('diff', 'nrm')
-        for gi, (mat_path, _) in enumerate(mat_groups):
-            diff, nrm = self._resolve_group_tex(paa_index, rvmat_index,
-                                                p3d_path, mat_path)
-            group_paths[gi] = {'diff': diff, 'nrm': nrm}
-            for kind, p in (('diff', diff), ('nrm', nrm)):
-                if p:
-                    tasks.setdefault(p, set()).add(kind)
-
-        # ── Шаг 2: параллельное декодирование ────────────────────────────────
-        decoded_diff = {}
-        decoded_nrm  = {}
-        n_tasks = len(tasks)
-        if n_tasks > 0:
-            self._status(f'Декодирование {n_tasks} текстур...', '#f9e2af')
-            self.root.update_idletasks()
-            with ThreadPoolExecutor(max_workers=min(4, n_tasks)) as ex:
-                # Submit один раз на каждый path
-                fut_to_kind = {}
-                for p, kinds in tasks.items():
-                    if 'diff' in kinds:
-                        fut = ex.submit(read_paa_cached, p)
-                        fut_to_kind[fut] = ('diff', p)
-                    if 'nrm' in kinds:
-                        fut = ex.submit(read_paa_cached, p)
-                        fut_to_kind[fut] = ('nrm', p)
-                for fut in as_completed(fut_to_kind):
-                    kind, p = fut_to_kind[fut]
-                    try:
-                        arr = fut.result()
-                        if kind == 'diff':
-                            decoded_diff[p] = arr
-                        else:
-                            decoded_nrm[p] = arr
-                    except Exception:
-                        if kind == 'diff':
-                            decoded_diff[p] = None
-                        else:
-                            decoded_nrm[p] = None
-
-        # ── Шаг 3: fallback для групп без текстуры ───────────────────────────
-        fb_diff_rgba = None
-        fb_nrm_rgba  = None
-        unloaded_paths = [gi for gi, paths in group_paths.items() if not paths['diff']]
-        if unloaded_paths and paa_index:
-            fb_diff = fb_nrm = None
+    def _prepare_model_textures(self, p3d_path, cache_key):
+        materials, tex_hint, *extra = cache_key
+        surface_refs = dict(extra[0]) if extra else {}
+        paa_index, rvmat_index = self._model_asset_indexes(p3d_path)
+        group_paths = {}
+        for key in materials:
+            direct, material = surface_refs.get(key, ('', key))
+            group_paths[key] = self._resolve_group_tex(
+                paa_index, rvmat_index, p3d_path, material, direct)
+        fallback = (None, None)
+        if not surface_refs and not any(key for key in materials):
             if tex_hint:
-                d, n = self._resolve_group_tex(paa_index, rvmat_index,
-                                               p3d_path, tex_hint)
-                if d: fb_diff, fb_nrm = d, n
-            if not fb_diff:
-                for k, v in paa_index.items():
-                    if k.endswith('_co.paa'):
-                        fb_diff = v
-                        fb_nrm  = paa_index.get(k.replace('_co.paa', '_nohq.paa'))
+                fallback = self._resolve_group_tex(paa_index, rvmat_index, p3d_path, tex_hint)
+            else:
+                name = os.path.splitext(os.path.basename(p3d_path))[0].casefold()
+                for stem in dict.fromkeys((name, re.sub(r'_[fmg]$', '', name))):
+                    candidate = stem + '_co.paa'
+                    if _indexed_asset(paa_index, candidate):
+                        fallback = self._resolve_group_tex(paa_index, rvmat_index, p3d_path, candidate)
                         break
-            if fb_diff:
-                fb_diff_rgba = decoded_diff.get(fb_diff) or read_paa_cached(fb_diff) if False else (decoded_diff.get(fb_diff))
-                if fb_diff_rgba is None:
+        decoded = {}
+        for diff, normal in (*group_paths.values(), fallback):
+            for path in (diff, normal):
+                if path and path not in decoded:
                     try:
-                        fb_diff_rgba = read_paa_cached(fb_diff)
-                    except Exception:
-                        fb_diff_rgba = None
-                if fb_nrm:
-                    fb_nrm_rgba = decoded_nrm.get(fb_nrm)
-                    if fb_nrm_rgba is None:
-                        try:
-                            fb_nrm_rgba = read_paa_cached(fb_nrm)
-                        except Exception:
-                            fb_nrm_rgba = None
-
-        # ── Шаг 4: сохранить в кэш модели ───────────────────────────────────
-        state['tex_data'] = {
-            'group_paths': group_paths,
-            'decoded_diff': decoded_diff,
-            'decoded_nrm':  decoded_nrm,
-            'fb_diff_rgba': fb_diff_rgba,
-            'fb_nrm_rgba':  fb_nrm_rgba,
-            'paa_index_size': len(paa_index),
-            'populated': True,
-        }
-
-        # ── Шаг 5: если модель активна — пушим в viewport ───────────────────
-        if idx == self._active_idx:
-            self._bind_textures_for_model(idx)
+                        decoded[path] = _solid_paa(path) if path.startswith('#') else read_paa_cached(path)
+                    except Exception as exc:
+                        decoded[path] = None
+                        _dbg(f'texture decode {path}: {exc}')
+        return {'key': cache_key, 'group_paths': group_paths, 'decoded': decoded,
+                'fallback': fallback, 'paa_index_size': len(paa_index), 'populated': True}
 
     def _bind_textures_for_model(self, idx):
         """v2.3: загружает текстуры модели idx в viewport из её кэша.
         Вызывается из _switch_to_model и из _resolve_textures_for (когда модель активна).
         """
-        if not USE_GL: return
-        if idx not in self._models:
+        if (not USE_GL or idx != self._active_idx
+                or getattr(self.viewport, '_mesh_loaded_for_idx', None) != idx
+                or getattr(self.viewport, '_tex_bound_for_idx', None) == idx):
             return
-        state = self._models[idx]
+        state = self._models.get(idx)
+        if not state:
+            return
         td = state.get('tex_data') or {}
         if not td.get('populated'):
-            # Если текстуры ещё не разрешены — запускаем resolve
-            self._resolve_textures_for(idx)
             return
-
-        group_paths = td.get('group_paths', {})
-        decoded_diff = td.get('decoded_diff', {})
-        decoded_nrm  = td.get('decoded_nrm', {})
-        fb_diff_rgba = td.get('fb_diff_rgba')
-        fb_nrm_rgba  = td.get('fb_nrm_rgba')
-
-        loaded_d = loaded_n = 0
-        # ── Привязка диффуз + нормаль для каждой группы ─────────────────────
-        for gi, paths in group_paths.items():
-            diff_p = paths.get('diff')
-            nrm_p  = paths.get('nrm')
-            if diff_p and diff_p in decoded_diff and decoded_diff[diff_p] is not None:
-                try:
-                    self.viewport.load_group_texture(gi, decoded_diff[diff_p])
-                    loaded_d += 1
-                except Exception:
-                    pass
-            if nrm_p and nrm_p in decoded_nrm and decoded_nrm[nrm_p] is not None:
-                try:
-                    self.viewport.load_group_normal(gi, decoded_nrm[nrm_p])
-                    loaded_n += 1
-                except Exception:
-                    pass
-
-        # ── Fallback для групп, у которых нет своей диффузной текстуры ──────
-        unloaded_groups = [gi for gi, g in enumerate(self.viewport.mesh_groups)
-                            if not g['has_tex']]
-        if unloaded_groups and fb_diff_rgba is not None:
-            for gi in unloaded_groups:
-                try:
-                    self.viewport.load_group_texture(gi, fb_diff_rgba)
-                    if fb_nrm_rgba is not None:
-                        self.viewport.load_group_normal(gi, fb_nrm_rgba)
-                    loaded_d += 1
-                except Exception:
-                    pass
+        self.viewport.tkMakeCurrent()
+        decoded = td['decoded']
+        fallback_diff, fallback_normal = td['fallback']
+        manual = state.get('_manual_textures', {})
+        for gi, group in enumerate(self.viewport.mesh_groups):
+            diff, normal = td['group_paths'].get(group['mat_path'], (None, None))
+            rgba = manual.get('diff', decoded.get(diff or fallback_diff))
+            nrms = manual.get('normal', decoded.get(normal or (fallback_normal if not diff else None)))
+            if rgba is not None and self.viewport._has_uv:
+                group['auto_alpha'] = _default_material_alpha(diff or fallback_diff)
+                self.viewport.load_group_texture(gi, rgba)
+            if nrms is not None and self.viewport._has_uv:
+                self.viewport.load_group_normal(gi, nrms)
+        self.viewport._tex_bound_for_idx = idx
+        if self._active_icon[0] == 'mats':
+            overrides = self.viewport._alpha_mats
+            for group in self.viewport.mesh_groups:
+                key = group['mat_path']
+                variable = getattr(self, '_alpha_vars', {}).get(key)
+                if variable is not None:
+                    variable.set(overrides.get(key, group.get('auto_alpha', False)))
+        editor = getattr(self, '_uv_editor', None)
+        if editor is not None and editor.winfo_exists():
+            editor.refresh()
 
         # ── Обновить UI индикаторы ──────────────────────────────────────────
         try:
@@ -11969,6 +11499,9 @@ class App:
         try:
             self._status('Диффуз...', '#f9e2af'); self.root.update()
             rgba = read_paa(path)
+            model = self._models.get(self._active_idx)
+            if model is not None:
+                model.setdefault('_manual_textures', {})['diff'] = rgba
             if USE_GL: self.viewport.load_texture(rgba)
             self._ind(self._diff_ind, True)
             self._status(f'✔ {os.path.basename(path)}\n{rgba.shape[1]}×{rgba.shape[0]}', '#a6e3a1')
@@ -11979,6 +11512,9 @@ class App:
         try:
             self._status('Нормаль...', '#f9e2af'); self.root.update()
             rgba = read_paa(path)
+            model = self._models.get(self._active_idx)
+            if model is not None:
+                model.setdefault('_manual_textures', {})['normal'] = rgba
             if USE_GL: self.viewport.load_normal_map(rgba)
             self._ind(self._nrm_ind, True)
             self._status(f'✔ Нормаль: {os.path.basename(path)}\n{rgba.shape[1]}×{rgba.shape[0]}', '#a6e3a1')
@@ -12514,13 +12050,6 @@ if __name__ == '__main__' or getattr(sys, 'frozen', False):
     splash = _show_splash(root)
     splash.update()
 
-    def _on_close():
-        _dbg('App closing')
-        if _dbg_file:
-            try: _dbg_file.close()
-            except Exception: pass
-        root.destroy()
-    root.protocol('WM_DELETE_WINDOW', _on_close)
     app  = App(root)
 
     if len(sys.argv) > 1 and sys.argv[1].lower().endswith('.p3d'):

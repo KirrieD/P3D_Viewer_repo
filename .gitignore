@@ -13,3 +13,5 @@ tex/
 app_settings.json
 *.p3dcache
 *.log
+/tools/odol56_reader/
+/proxies/*_proxy/
