@@ -1,5 +1,7 @@
 """Executed inside Blender. Jobs are consumed by a Blender application timer."""
+import importlib
 import json
+import shutil
 from pathlib import Path
 import sys
 
@@ -23,8 +25,9 @@ def _import_obj(path, collection):
     return imported
 
 
-def _material(folder, data, label):
-    material = bpy.data.materials.new(label)
+def _material(folder, data, label, material=None):
+    if material is None:
+        material = bpy.data.materials.new(label)
     material.use_nodes = True
     tree = material.node_tree
     shader = tree.nodes.get('Principled BSDF')
@@ -48,11 +51,149 @@ def _material(folder, data, label):
     return material
 
 
+def _native_plugin(path):
+    import addon_utils
+
+    if any(name.rsplit('.', 1)[-1] == 'Arma3ObjectBuilder' for name in bpy.context.preferences.addons.keys()):
+        raise RuntimeError('Отключите Arma 3 Object Builder перед запуском DayZ Object Builder.')
+    if path and path not in sys.path:
+        sys.path.insert(0, path)
+    matches = [module.__name__ for module in addon_utils.modules()
+               if 'DayZ Object Builder' in module.bl_info.get('name', '')]
+    for module in dict.fromkeys((*matches, 'DZObjectBuilder')):
+        plugin = addon_utils.enable(module, default_set=True)
+        if plugin:
+            return plugin.__name__
+    raise RuntimeError('Нужен DayZ Object Builder (DZOB) для Blender.')
+
+
+def _import_native(manifest, data):
+    folder = manifest.parent
+    plugin = _native_plugin(data.get('addon_path'))
+    source = folder / data['p3d']
+    original_config = folder / 'model.cfg'
+    with source.open('rb') as file:
+        signature = file.read(4)
+        file.seek(0)
+        if signature == b'ODOL' and not original_config.exists():
+            odol = importlib.import_module(plugin + '.io.data_p3d_odol').ODOL_File.read(file)
+            config = importlib.import_module(plugin + '.io.mcfg_from_odol')
+            if config.is_worth_writing(odol):
+                config.write_file([(source.stem, odol)], str(original_config))
+    before = set(bpy.data.objects)
+    result = bpy.ops.dzob.import_p3d(filepath=str(source), absolute_paths=False,
+                                    additional_data={'NORMALS', 'FLAGS', 'PROPS', 'MASS', 'SELECTIONS', 'UV', 'MATERIALS'})
+    if 'FINISHED' not in result:
+        raise ValueError(f'Не удалось импортировать {source.name}')
+    imported = [obj for obj in bpy.data.objects if obj not in before]
+    meshes = [obj for obj in imported if obj.type == 'MESH' and obj.a3ob_properties_object.is_a3_lod]
+    if not meshes:
+        raise ValueError(f'В {source.name} не импортировано ни одного LOD')
+    for obj in imported:
+        obj['p3dv_manifest'] = str(manifest)
+    if original_config.is_file():
+        text = bpy.data.texts.new(f'{folder.name} / model.cfg')
+        text.write(original_config.read_text(encoding='utf-8-sig', errors='replace'))
+        if 'cfgskeletons' in text.as_string().casefold():
+            bpy.ops.dzob.import_mcfg(filepath=str(original_config), force_lowercase=False)
+    channels = {}
+    for material in data.get('materials', ()):
+        pair = tuple(str(material.get(key, '')).replace('/', '\\').casefold()
+                     for key in ('p3d_texture', 'p3d_material'))
+        if any(pair):
+            channels[pair] = material
+    configured = set()
+    for obj in meshes:
+        for material in obj.data.materials:
+            if material is None or material in configured:
+                continue
+            props = material.a3ob_properties_material
+            pair = tuple(value.replace('/', '\\').casefold()
+                         for value in (props.texture_path, props.material_path))
+            if pair in channels:
+                _material(folder, channels[pair], material.name, material)
+                configured.add(material)
+    bpy.ops.object.select_all(action='DESELECT')
+    for obj in meshes:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = next((obj for obj in meshes if obj.data.polygons), meshes[0])
+    return meshes
+
+
+def _return_native(manifest):
+    folder = manifest.parent
+    data = json.loads(manifest.read_text(encoding='utf-8'))
+    old = bpy.context.selected_objects[:]
+    active = bpy.context.view_layer.objects.active
+    selected = [obj for obj in bpy.context.visible_objects
+                if obj.type == 'MESH' and obj.get('p3dv_manifest') == str(manifest)
+                and obj.a3ob_properties_object.is_a3_lod]
+    if not selected:
+        raise ValueError('Нет видимых LOD выбранной модели.')
+    index = 1
+    while True:
+        out = folder / ('Возврат' if index == 1 else f'Возврат ({index})')
+        try:
+            out.mkdir()
+            break
+        except FileExistsError:
+            index += 1
+    output = out / data['p3d']
+    try:
+        for obj in old:
+            obj.select_set(False)
+        for obj in selected:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = selected[0]
+        status = bpy.ops.dzob.export_p3d(filepath=str(output), use_selection=True)
+        if 'FINISHED' not in status or not output.is_file():
+            raise ValueError('DayZ Object Builder не создал P3D.')
+        with output.open('rb') as file:
+            if file.read(4) != b'MLOD':
+                raise ValueError('Результат должен быть MLOD.')
+        config = folder / 'model.cfg'
+        config_text = bpy.data.texts.get(f'{folder.name} / model.cfg')
+        if config_text is not None:
+            (out / 'model.cfg').write_text(config_text.as_string(), encoding='utf-8')
+        elif config.is_file():
+            shutil.copy2(config, out / config.name)
+        pending = folder / 'viewer_return.pending'
+        pending.write_text(json.dumps({'path': str(output)}, ensure_ascii=False), encoding='utf-8')
+        pending.replace(folder / 'viewer_return.json')
+        return output
+    finally:
+        for obj in selected:
+            obj.select_set(False)
+        for obj in old:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = active
+
+
+class P3DV_OT_return_model(bpy.types.Operator):
+    bl_idname = 'p3dv.return_model'
+    bl_label = 'Вернуть P3D в Viewer'
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or not obj.get('p3dv_manifest'):
+            self.report({'ERROR'}, 'Выберите объект модели, открытой через полный импорт P3D Viewer.')
+            return {'CANCELLED'}
+        try:
+            path = _return_native(Path(obj['p3dv_manifest']))
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, str(path))
+        return {'FINISHED'}
+
+
 def import_package(manifest):
     manifest = Path(manifest)
     data = json.loads(manifest.read_text(encoding='utf-8'))
     if data.get('version') != 1:
         raise ValueError(f'Unsupported export manifest {manifest}')
+    if data.get('p3d'):
+        return _import_native(manifest, data)
     folder = manifest.parent
     collection = bpy.data.collections.new(folder.name)
     bpy.context.scene.collection.children.link(collection)
@@ -88,6 +229,7 @@ def import_package(manifest):
 
 def start(inbox):
     inbox = Path(inbox)
+    bpy.utils.register_class(P3DV_OT_return_model)
 
     def poll():
         (inbox / 'alive').touch()
@@ -99,7 +241,12 @@ def start(inbox):
                 continue
             try:
                 for path in json.loads(claimed.read_text(encoding='utf-8')):
-                    import_package(path)
+                    try:
+                        import_package(path)
+                    except Exception as exc:
+                        (Path(path).parent / 'viewer_import.error').write_text(str(exc), encoding='utf-8')
+                        print(f'P3D Viewer import: {exc}')
+
             except Exception as exc:
                 claimed.with_suffix('.error').write_text(str(exc), encoding='utf-8')
                 print(f'P3D Viewer import: {exc}')

@@ -45,7 +45,7 @@ def _write_mesh(path, mesh, texture_files=None):
         path.with_suffix('.mtl').write_text('\n'.join(lines), encoding='utf-8')
 
 
-def write_model_package(destination, name, mesh, textures, proxies, offset=(0, 0, 0)):
+def write_model_package(destination, name, mesh, textures, proxies, offset=(0, 0, 0), *, native=None, surfaces=None):
     destination = Path(destination)
     base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .')[:80] or 'P3D'
     index = 1
@@ -60,6 +60,8 @@ def write_model_package(destination, name, mesh, textures, proxies, offset=(0, 0
         materials = []
         for i, (material, _) in enumerate(mesh['mat_groups']):
             channels = {'name': str(material)}
+            if surfaces is not None and material in surfaces:
+                channels['p3d_texture'], channels['p3d_material'] = surfaces[material]
             color, normal = textures.get(material, (None, None))
             if color is not None:
                 image = Image.fromarray(color).convert('RGBA')
@@ -85,8 +87,17 @@ def write_model_package(destination, name, mesh, textures, proxies, offset=(0, 0
             proxy_records.append(record)
         _json(folder / 'proxies.json', proxy_records)
         manifest = folder / 'viewer_export.json'
-        _json(manifest, {'version': 1, 'name': name, 'offset': list(offset), 'mesh': 'model.obj',
-                         'materials': materials, 'proxies': 'proxies.json'})
+        data = {'version': 1, 'name': name, 'offset': list(offset), 'mesh': 'model.obj',
+                'materials': materials, 'proxies': 'proxies.json'}
+        if native:
+            source, addon_path = native
+            source = Path(source)
+            shutil.copy2(source, folder / source.name)
+            config = source.with_name('model.cfg')
+            if config.is_file():
+                shutil.copy2(config, folder / config.name)
+            data.update(p3d=source.name, addon_path=addon_path, viewer_source=str(source))
+        _json(manifest, data)
         return manifest
     except BaseException:
         if folder.resolve().parent == destination.resolve():
@@ -101,7 +112,7 @@ def launch_import(blender, manifests):
     import sys
     import time
 
-    inbox = Path(tempfile.gettempdir()) / 'p3d_viewer_blender_v2'
+    inbox = Path(tempfile.gettempdir()) / 'p3d_viewer_blender_v3'
     inbox.mkdir(exist_ok=True)
     bridge = Path(__file__).with_name('blender_package_bridge.py')
     with tempfile.NamedTemporaryFile(dir=inbox, suffix='.pending', delete=False) as file:

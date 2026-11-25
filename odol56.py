@@ -31,12 +31,13 @@ def load_odol56(path, data):
             error = process.stderr.decode('utf-8', 'replace').strip()[-500:]
             raise RuntimeError(f'Не удалось загрузить ODOL 56: {error or process.returncode}')
         decoded = json.loads(result.read_bytes())
-    proxies = read_odol_proxies(data, decoded['lod'])
+    proxies = decoded['proxies'] if decoded.get('format') == 'MLOD' else read_odol_proxies(data, decoded['lod'])
     return viewer_mesh(decoded, proxies or [])
 
 
 def viewer_mesh(decoded, proxies):
-    if decoded['version'] != 56:
+    mlod = decoded.get('format') == 'MLOD'
+    if not mlod and decoded['version'] != 56:
         raise ValueError('Ожидалась модель DayZ ODOL 56')
     pts, nrms, uvs = decoded['vertices'], decoded['normals'], decoded['uvs']
     if not pts or len(nrms) != len(pts) or (uvs and len(uvs) != len(pts)):
@@ -141,7 +142,7 @@ def viewer_mesh(decoded, proxies):
         'robust_limit': base, 'limit': base * 50, 'face_mats': face_mats,
         'initial_split': 0, 'exact_materials': True, 'surface_textures': surfaces,
         'model_origin': decoded.get('model_origin', (0., 0., 0.)),
-        'diag': {'decoder': 'DayZ ODOL 56', 'lod': decoded['lod'], 'good_tris': count,
+        'diag': {'decoder': 'MLOD' if mlod else 'DayZ ODOL 56', 'lod': decoded['lod'], 'good_tris': count,
                  'hidden_helper_faces': hidden},
     }
     return pts, uvs, nrms, tris, texture_hint, group_list, raw

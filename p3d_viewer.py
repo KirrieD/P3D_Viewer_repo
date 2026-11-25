@@ -1,3 +1,4 @@
+from pathlib import Path
 # -*- coding: utf-8 -*-
 import os, sys, struct, ctypes, re, io, subprocess, tempfile, json, queue, threading, datetime, hashlib, time
 import glob as _glob
@@ -40,7 +41,7 @@ try:
 except Exception:
     EMBEDDED_CONFIGS = {}
 
-VERSION    = 'v0.1.66'
+VERSION    = 'v0.1.67'
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MIKERO     = r'C:\Program Files (x86)\Mikero\DePboTools\bin'
 DERAP_EXE  = os.path.join(MIKERO, 'DeRap.exe')
@@ -2369,6 +2370,8 @@ def parse_p3d(path, uv_limit=1.5, edge_mult=50):
     if '--p3d-subproc' in sys.argv:
         print(f'[subproc] parse_p3d start: {path}', file=sys.stderr, flush=True)
     data = open(path, 'rb').read()
+    if data[:4] == b'MLOD':
+        return load_odol56(path, data)
     if data[:4] != b'ODOL':
         if '--p3d-subproc' in sys.argv:
             print(f'[subproc] parse_p3d: not ODOL (header={data[:8]!r})', file=sys.stderr, flush=True)
@@ -9259,7 +9262,7 @@ class App:
             _save_app_settings(self._app_settings)
         return found
 
-    def _export_to_blender(self, p3d_paths):
+    def _export_to_blender(self, p3d_paths, *, native=False):
         """Snapshot the current edits and prepare independent packages off the UI thread."""
         if not p3d_paths:
             self._status('Нет моделей для экспорта', '#f38ba8')
@@ -9274,6 +9277,11 @@ class App:
             return
         self._app_settings['blender_export_dir'] = destination
         _save_app_settings(self._app_settings)
+        addon_path = self._app_settings.get('blender_dzob_path', '')
+        if native and not addon_path:
+            archives = Path(_EXE_DIR).parent / 'P3D_Viewer_Archive'
+            local = next(archives.glob('*/P3D_Viewer_repo/_build/dzob-*-src/*/DZObjectBuilder/__init__.py'), None)
+            addon_path = str(local.parent.parent) if local else ''
         ready = {os.path.normcase(os.path.abspath(state['path'])): dict(state)
                  for state in self._models.values() if state.get('status') == 'ready'}
         if self.current_file:
@@ -9341,7 +9349,9 @@ class App:
                                 _dbg(f'Blender proxy {point["name"]}: {exc}')
                         attachments.append((point, preview))
                     manifests.append(write_model_package(destination, os.path.splitext(os.path.basename(path))[0],
-                                                         mesh, textures, attachments, offsets.get(key, (0, 0, 0))))
+                                                         mesh, textures, attachments, offsets.get(key, (0, 0, 0)),
+                                                         native=(path, addon_path) if native else None,
+                                                         surfaces=model_raw.get('surface_textures') if native else None))
                 except Exception as exc:
                     errors.append(f'{path}: {exc}')
             if manifests:
@@ -9351,7 +9361,7 @@ class App:
                     errors.append(str(exc))
             if errors:
                 _write_log('blender_export_error.txt', errors)
-            return len(manifests), errors
+            return manifests, errors
 
         if not hasattr(self, '_blender_export_executor'):
             self._blender_export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='blender-export')
@@ -9361,13 +9371,41 @@ class App:
             if not future.done():
                 self.root.after(50, done)
                 return
-            count, errors = future.result()
-            text = f'Пакетов для Blender: {count}'
+            manifests, errors = future.result()
+            if native and manifests:
+                if not hasattr(self, '_blender_returns'):
+                    self._blender_returns = {}
+                    self.root.after(500, self._poll_blender_returns)
+                self._blender_returns.update({manifest: None for manifest in manifests})
+            text = f'Пакетов для Blender: {len(manifests)}'
             if errors:
                 text += f'. Ошибок: {len(errors)}. См. blender_export_error.txt'
             self._status(text, '#f9e2af' if errors else '#a6e3a1')
 
         self.root.after(50, done)
+
+    def _poll_blender_returns(self):
+        for manifest, last in tuple(self._blender_returns.items()):
+            folder = manifest.parent
+            error = folder / 'viewer_import.error'
+            try:
+                if error.is_file():
+                    self._status(error.read_text(encoding='utf-8'), '#f38ba8')
+                    self._blender_returns.pop(manifest, None)
+                    continue
+                reply = json.loads((folder / 'viewer_return.json').read_text(encoding='utf-8'))
+                path = Path(reply['path']).resolve()
+                if path != last and path.suffix.lower() == '.p3d' and path.is_relative_to(folder.resolve()):
+                    self._blender_returns[manifest] = path
+                    exported = json.loads(manifest.read_text(encoding='utf-8'))
+                    source = exported.get('viewer_source')
+                    workspace = self._mod_workspaces.get(source)
+                    if workspace is not None:
+                        self._mod_workspaces[str(path)] = workspace
+                    self._load_p3d(str(path))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        self.root.after(500, self._poll_blender_returns)
 
     def _set_scene_mode(self, scene):
         self._scene_mode = scene
@@ -9684,7 +9722,14 @@ class App:
             paths = [state['path'] for state in self._models.values() if state.get('status') == 'ready']
             self._export_to_blender(paths)
 
-        ttk.Button(loaded_parent, text='В Blender', command=export_loaded).pack(anchor='e', padx=8, pady=4)
+        def export_native():
+            state = self._models.get(self._active_idx, {})
+            self._export_to_blender([state['path']] if state.get('status') == 'ready' else [], native=True)
+
+        blender_row = ttk.Frame(loaded_parent)
+        blender_row.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Button(blender_row, text='Меш в Blender', command=export_loaded).pack(side=tk.LEFT)
+        ttk.Button(blender_row, text='P3D в Blender', command=export_native).pack(side=tk.RIGHT)
         # ── Список загруженных моделей (скроллируемый холст) ─────────────────────
         tk.Frame(loaded_parent, bg=T['bg_sep'], height=1).pack(fill=tk.X, padx=8, pady=(4, 0))
         tk.Label(loaded_parent, text='Загружено:',
@@ -11406,7 +11451,17 @@ class App:
     def _prepare_model_textures(self, p3d_path, cache_key):
         materials, tex_hint, *extra = cache_key
         surface_refs = dict(extra[0]) if extra else {}
-        paa_index, rvmat_index = self._model_asset_indexes(p3d_path)
+        asset_path = p3d_path
+        full_path = Path(p3d_path)
+        if full_path.parent.name.startswith('Возврат'):
+            try:
+                exchange = json.loads((full_path.parent.parent / 'viewer_export.json').read_text(encoding='utf-8'))
+                source = exchange.get('viewer_source')
+                if source and os.path.isfile(source):
+                    asset_path = source
+            except (OSError, ValueError, TypeError):
+                pass
+        paa_index, rvmat_index = self._model_asset_indexes(asset_path)
         group_paths = {}
         for key in materials:
             direct, material = surface_refs.get(key, ('', key))
