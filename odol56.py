@@ -145,4 +145,12 @@ def viewer_mesh(decoded, proxies):
         'diag': {'decoder': 'MLOD' if mlod else 'DayZ ODOL 56', 'lod': decoded['lod'], 'good_tris': count,
                  'hidden_helper_faces': hidden},
     }
+    valid_slots = set(surfaces.values())
+    raw['selection_material_slots'] = {
+        name: [list(pair) for pair in sorted({
+            tuple(decoded['face_slots'][i]) for i in faces
+            if 0 <= i < len(decoded['face_slots']) and i not in proxy_faces
+        } & valid_slots)]
+        for name, faces in decoded.get('selection_faces', {}).items()
+    }
     return pts, uvs, nrms, tris, texture_hint, group_list, raw

@@ -21,6 +21,8 @@ from hub_appearance import find_hub_theme, read_hub_palette
 from viewer_controls import EDIT_FIELDS, TOGGLE_ACTIONS, binding_dialog, event_key, read_bindings
 from mesh_workspace import pick_triangle, scene_layout, transform_uv
 from uv_editor import UVEditor
+from item_material_editor import MaterialEditor
+from texture_conversion import CONVENTIONS, convert_texture, export_png
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -42,7 +44,7 @@ try:
 except Exception:
     EMBEDDED_CONFIGS = {}
 
-VERSION    = 'v0.1.70'
+VERSION    = 'v0.1.71'
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MIKERO     = r'C:\Program Files (x86)\Mikero\DePboTools\bin'
 DERAP_EXE  = os.path.join(MIKERO, 'DeRap.exe')
@@ -4117,6 +4119,8 @@ class App:
         self._sidebar_visible = True
 
         self._mod_workspaces = {}
+        self._material_sources = {}
+        self._material_cache = os.path.join(_CACHE_DIR, 'material-projects')
         self._scene_mode = False
         self._scene_positions = {}
         self._scene_vectors = {}
@@ -5470,6 +5474,9 @@ class App:
         f = parent or self._make_section('МАТЕРИАЛЫ')
         T = self._T()
         self._sep(f); self._lbl(f, 'УПРАВЛЕНИЕ МАТЕРИАЛАМИ')
+        self._btn(f, 'Текстуры и расцветки…', self._open_material_editor,
+                  hint='Назначить карты группам граней, изменить расцветки и сохранить модель.').pack(
+                      fill=tk.X, padx=10, pady=3)
         # v3.2.0: scrollable mat_panel — Canvas + inner Frame
         self._mat_canvas = tk.Canvas(f, bg=T['bg_side'],
                                      highlightthickness=1,
@@ -9395,6 +9402,8 @@ class App:
                     workspace = self._mod_workspaces.get(source)
                     if workspace is not None:
                         self._mod_workspaces[str(path)] = workspace
+                    if source in self._material_sources:
+                        self._material_sources[str(path)] = self._material_sources[source]
                     self._load_p3d(str(path))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -9979,6 +9988,34 @@ class App:
         p = filedialog.askopenfilename(title='Диффузная текстура (_co.paa)',
             filetypes=[('PAA', '*.paa'), ('Все', '*.*')])
         if p: self._load_paa(p)
+
+    def _open_material_editor(self):
+        state = self._models.get(self._active_idx)
+        if not state or state.get('status') != 'ready':
+            self._status('Сначала откройте модель.')
+            return
+        current = getattr(self, '_material_editor', None)
+        if current is not None and current.winfo_exists():
+            if current.idx == self._active_idx:
+                current.lift()
+                return
+            current.close()
+        def material_source(path):
+            data = Path(path).read_bytes()
+            if data.startswith(b'\x00raP'):
+                text = _derap(path)
+                if text is None:
+                    raise ValueError(f'CfgConvert не прочитал {path}.')
+                return text
+            return data.decode('utf-8-sig')
+        self._material_editor = MaterialEditor(self, self._active_idx, state,
+                                               IMAGE_TO_PAA, read_paa, material_source)
+        self._apply_palette_recursive(self._material_editor)
+
+    def _refresh_material_preview(self, idx):
+        if USE_GL and idx == self._active_idx:
+            self.viewport._tex_bound_for_idx = None
+            self._resolve_textures_for(idx)
 
     def _open_nrm(self):
         p = filedialog.askopenfilename(title='Карта нормалей (_nohq.paa)',
@@ -11413,7 +11450,10 @@ class App:
         if not USE_GL or not state or state.get('status') != 'ready':
             return
         materials = tuple(dict.fromkeys(path for path, _ in state['mat_groups']))
-        cache_key = _surface_cache_key(materials, state.get('tex_hint', ''), state.get('raw') or {})
+        surface_data = state.get('raw') or {}
+        if state.get('_studio_refs'):
+            surface_data = {**surface_data, 'surface_textures': state['_studio_refs']}
+        cache_key = _surface_cache_key(materials, state.get('tex_hint', ''), surface_data)
         if state.get('tex_data', {}).get('key') == cache_key:
             self._bind_textures_for_model(idx)
             return
@@ -11508,6 +11548,14 @@ class App:
             diff, normal = td['group_paths'].get(group['mat_path'], (None, None))
             rgba = manual.get('diff', decoded.get(diff or fallback_diff))
             nrms = manual.get('normal', decoded.get(normal or (fallback_normal if not diff else None)))
+            maps = state.get('_studio_preview', {}).get(group['mat_path'], {})
+            if '_co' in maps:
+                rgba = maps['_co'][2]
+                diff = maps['_co'][0]
+            if '_nohq' in maps:
+                nrms = maps['_nohq'][2]
+            if state.get('_studio_refs'):
+                group['has_tex'] = group['has_nrm'] = False
             if rgba is not None and self.viewport._has_uv:
                 group['auto_alpha'] = _default_material_alpha(diff or fallback_diff)
                 self.viewport.load_group_texture(gi, rgba)
@@ -11692,8 +11740,7 @@ class App:
         out = os.path.splitext(path)[0] + '.png'
         try:
             self._status('Конвертация...', '#f9e2af'); self.root.update()
-            rgba = read_paa(path)
-            Image.fromarray(rgba, 'RGBA').save(out)
+            export_png(path, out, read_paa)
             self._status(f'✔ {os.path.basename(out)}', '#a6e3a1')
             messagebox.showinfo('Готово', f'Сохранено:\n{out}')
         except Exception as e:
@@ -11705,23 +11752,30 @@ class App:
             messagebox.showwarning('', 'Сначала загрузите P3D файл'); return
         out_dir = filedialog.askdirectory(title='Папка для PNG файлов')
         if not out_dir: return
-        paa_idx = self._build_paa_index(self.current_file)
+        state = self._models.get(self._active_idx, {})
+        texture_data = state.get('tex_data') or {}
+        files = dict.fromkeys(path for pair in (*texture_data.get('group_paths', {}).values(),
+                                                texture_data.get('fallback', (None, None)))
+                              for path in pair if path and os.path.isfile(path))
+        for maps in state.get('_studio_preview', {}).values():
+            for _, path, _ in maps.values():
+                files[str(path)] = None
         done = err = 0
         self._status('Конвертация...', '#f9e2af'); self.root.update()
-        seen = set()
-        for mat_path, _ in self.mat_groups:
-            bname = os.path.basename((mat_path or '').replace('\\', os.sep)).lower()
-            if bname in seen or not bname.endswith('.paa'): continue
-            seen.add(bname)
-            src = paa_idx.get(bname)
-            if src and os.path.isfile(src):
-                dst = os.path.join(out_dir, os.path.splitext(bname)[0] + '.png')
-                try:
-                    rgba = read_paa(src)
-                    Image.fromarray(rgba, 'RGBA').save(dst)
-                    done += 1
-                except Exception:
-                    err += 1
+        used = set()
+        for src in files:
+            base = Path(src).stem
+            dst = Path(out_dir) / (base + '.png')
+            index = 2
+            while dst.name.casefold() in used or dst.exists():
+                dst = Path(out_dir) / f'{base} ({index}).png'
+                index += 1
+            used.add(dst.name.casefold())
+            try:
+                export_png(src, dst, read_paa)
+                done += 1
+            except Exception:
+                err += 1
         if done == 0 and err == 0:
             self._status('Нет PAA текстур в модели', '#f9e2af')
         else:
@@ -11741,18 +11795,11 @@ class App:
         done = err = 0
         self._status('Конвертация...', '#f9e2af'); self.root.update()
         for src in paths:
-            dst = os.path.splitext(src)[0] + '.paa'
+            stem = Path(src).stem.casefold()
+            kind = next((suffix for suffix in CONVENTIONS if stem.endswith(suffix)), '_co')
             try:
-                r = subprocess.run(
-                    [IMAGE_TO_PAA, src, dst],
-                    capture_output=True, timeout=60,
-                    cwd=os.path.dirname(IMAGE_TO_PAA),
-                    creationflags=_NO_WIN
-                )
-                if r.returncode == 0 and os.path.isfile(dst):
-                    done += 1
-                else:
-                    err += 1
+                convert_texture(src, Path(src).with_suffix('.paa'), kind, IMAGE_TO_PAA)
+                done += 1
             except Exception:
                 err += 1
         self._status(f'✔ {done} PAA  ошибок: {err}', '#a6e3a1' if err == 0 else '#f9e2af')

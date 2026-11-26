@@ -297,12 +297,21 @@ class ModBrowser(tk.Toplevel):
         if not asset:
             return
 
-        def ready(path):
+        def ready(result):
+            path, matches = result
             self.app._mod_workspaces[str(path)] = workspace
+            if hasattr(self.app, '_material_sources'):
+                self.app._material_sources[str(path)] = workspace, asset, matches
             self.app._load_p3d(str(path))
             self.status.set(f'Модель отправлена в Viewer: {path.name}')
 
-        self.submit(lambda: workspace.materialize(asset), ready)
+        def read():
+            path = workspace.materialize(asset)
+            try:
+                return path, workspace.inspect(asset)[1]
+            except (OSError, ValueError, RuntimeError):
+                return path, {}
+        self.submit(read, ready)
 
     def export(self):
         item, _, addon = self.matches[self.class_name.get().casefold()]

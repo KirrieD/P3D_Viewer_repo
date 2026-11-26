@@ -45,6 +45,8 @@ def read_model(path):
             if selection.name.casefold().startswith('proxy:')
             or selection.name.casefold() in ('rightshoulder', 'leftshoulder', 'pelvis')
         },
+        'selection_faces': {selection.name: selection.faces for selection in lod.named_selections
+                            if selection.is_sectional and selection.faces},
     }
 
 
