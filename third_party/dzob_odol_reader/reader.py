@@ -74,9 +74,12 @@ def read_mlod(source):
         faces.append(face)
         slots.append((texture, material))
     named = {}
+    selections = {}
     proxies = []
     for tag in lod.taggs:
         if not tag.is_proxy():
+            if tag.is_selection() and tag.data.weight_faces:
+                selections[tag.name] = [i for i, _ in tag.data.weight_faces]
             continue
         selected = [i for i, _ in tag.data.weight_faces]
         if not selected:
@@ -96,7 +99,7 @@ def read_mlod(source):
                             'idx': int(tag.name.rsplit('.', 1)[1])})
     return {'format': 'MLOD', 'version': model.version, 'lod': index, 'vertices': vertices,
             'normals': normals, 'uvs': uvs, 'faces': faces, 'face_slots': slots,
-            'named_faces': named, 'proxies': proxies}
+            'named_faces': named, 'selection_faces': selections, 'proxies': proxies}
 
 
 def main():

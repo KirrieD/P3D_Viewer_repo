@@ -1,9 +1,22 @@
 import unittest
+from pathlib import Path
+import tempfile
 
-from odol56 import viewer_mesh
+from odol56 import load_odol56, viewer_mesh
+from test_mlod_materials import _lod, _model, _tag
 
 
 class Odol56Tests(unittest.TestCase):
+    def test_mlod_exports_named_material_selections_for_variant_preview(self):
+        pair = ('old_co.paa', 'body.rvmat')
+        selection = _tag(b'camo', b'\1\1\1\0\0\0\1')
+        data = _model(_lod(1, [((0, 1, 2), pair)], selection))
+        with tempfile.TemporaryDirectory() as tmp:
+            p3d = Path(tmp) / 'model.p3d'
+            p3d.write_bytes(data)
+            raw = load_odol56(p3d, data)[-1]
+        self.assertEqual(raw['selection_material_slots'], {'camo': [list(pair)]})
+
     def test_drops_proxy_and_equipment_helpers_only(self):
         decoded = {
             'version': 56, 'lod': 0,

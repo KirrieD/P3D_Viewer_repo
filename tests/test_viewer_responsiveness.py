@@ -1,12 +1,39 @@
 from types import SimpleNamespace
 from concurrent.futures import Future
+from io import StringIO
+import json
+from pathlib import Path
+import pickle
+import tempfile
 from unittest.mock import Mock, patch
 import unittest
 
-from p3d_viewer import App
+from p3d_viewer import App, _p3d_subprocess_main
 
 
 class ViewerResponsivenessTests(unittest.TestCase):
+    def test_geometry_worker_preserves_material_selection_mapping(self):
+        slots = {'camoFemale': [['old_co.paa', 'body.rvmat']]}
+        geometry = ([], [], [], [], '', [], {'selection_material_slots': slots})
+        with tempfile.TemporaryDirectory() as tmp:
+            request = {'cmd': 'parse', 'p3d_path': 'model.p3d',
+                       'out_prefix': str(Path(tmp) / 'decoded')}
+            output = StringIO()
+            with patch('p3d_viewer.parse_p3d', return_value=geometry), \
+                    patch('sys.stdin', StringIO(json.dumps(request))), patch('sys.stdout', output):
+                _p3d_subprocess_main()
+            reply = json.loads(output.getvalue())
+            self.assertTrue(reply['ok'], reply)
+            metadata = json.loads(Path(reply['result_json']).read_text(encoding='utf-8'))
+            with Path(metadata['files']['extra']).open('rb') as file:
+                self.assertEqual(pickle.load(file)['selection_material_slots'], slots)
+            app = SimpleNamespace(_models={0: {}}, _load_procs={}, _active_idx=None,
+                                  _switch_to_model=Mock(), _stop_spinner=Mock(), _set_loading=Mock(),
+                                  _load_p3d_error=Mock())
+            App._load_p3d_apply(app, 0, 'model.p3d', metadata)
+            app._load_p3d_error.assert_not_called()
+            self.assertEqual(app._models[0]['raw']['selection_material_slots'], slots)
+
     def test_reselecting_cached_variant_discards_an_older_texture_job(self):
         key = (('body',), '', (('body', ('base.paa', '')),))
         future = Future()

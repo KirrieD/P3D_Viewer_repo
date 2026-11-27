@@ -44,7 +44,7 @@ try:
 except Exception:
     EMBEDDED_CONFIGS = {}
 
-VERSION    = 'v0.1.72'
+VERSION    = 'v0.1.73'
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MIKERO     = r'C:\Program Files (x86)\Mikero\DePboTools\bin'
 DERAP_EXE  = os.path.join(MIKERO, 'DeRap.exe')
@@ -2938,6 +2938,7 @@ def _p3d_subprocess_main():
                 'face_mats':      raw.get('face_mats', []),
                 'exact_materials': raw.get('exact_materials', False),
                 'surface_textures': raw.get('surface_textures', {}),
+                'selection_material_slots': raw.get('selection_material_slots', {}),
                 'base_limit':     raw.get('base_limit', 1.0),
                 'best_tris':      raw.get('best_tris', []),
                 'pts_arr':        raw.get('pts_arr', []),
@@ -11268,6 +11269,7 @@ class App:
                 'face_mats':  extra.get('face_mats', []),
                 'exact_materials': extra.get('exact_materials', False),
                 'surface_textures': extra.get('surface_textures', {}),
+                'selection_material_slots': extra.get('selection_material_slots', {}),
                 'base_limit': extra.get('base_limit', 1.0),
                 'robust_limit': extra.get('robust_limit', extra.get('base_limit', 1.0)),  # v2.8: подхватываем из extra
                 # v2.8 BUGFIX: раньше тут было tris_t (184 отфильтрованных), из-за чего
