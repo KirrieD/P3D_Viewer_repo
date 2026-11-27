@@ -13,6 +13,38 @@ from mlod_materials import list_material_slots, list_selection_material_slots
 from texture_conversion import CONVENTIONS, convert_texture, texture_destination
 
 
+SAVE_COMMANDS = (
+    ('Сохранить MLOD…', 'mlod'),
+    ('Сохранить ODOL…', 'odol'),
+    ('Собрать PBO…', 'pbo'),
+    ('Обновить активный PBO…', 'update'),
+)
+
+
+def material_variants(source, drafts):
+    variants = {'Базовый': {}}
+    if source:
+        variants.update({item.name: fields for item, fields, _ in source[2].values()
+                         if 'hiddenselectionstextures' in fields or 'hiddenselectionsmaterials' in fields})
+    variants.update({name: {} for name in drafts if name not in variants})
+    return variants
+
+
+def apply_material_variant(state, variants, name):
+    raw = state.get('raw') or {}
+    selections = state.get('_material_selections', raw.get('selection_material_slots', {}))
+    replacements = variant_look(variants.get(name, {}), selections)
+    drafts = state.get('_material_drafts', {})
+    base, current = drafts.get('Базовый', {}), drafts.get(name, {})
+    assigned = {slot: {**base.get(slot, {}), **current.get(slot, {})}
+                for slot in dict.fromkeys((*base, *current))}
+    refs = {group: tuple(pair) for group, pair in raw.get('surface_textures', {}).items()}
+    state['_material_variant'] = name
+    state['_studio_refs'] = {group: replacements.get(pair, pair) for group, pair in refs.items()}
+    state['_studio_preview'] = {group: assigned[pair] for group, pair in refs.items() if pair in assigned}
+    return replacements, assigned
+
+
 class MaterialEditor(tk.Toplevel):
     def __init__(self, app, idx, state, converter, decode, read_material):
         super().__init__(app.root)
@@ -28,12 +60,9 @@ class MaterialEditor(tk.Toplevel):
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='materials')
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.busy = False
+        self._pending_save = None
         self.drafts = state.setdefault('_material_drafts', {'Базовый': {}})
-        self.variants = {'Базовый': {}}
-        if self.source:
-            _, _, matches = self.source
-            self.variants.update({item.name: fields for item, fields, _ in matches.values()
-                                  if 'hiddenselectionstextures' in fields or 'hiddenselectionsmaterials' in fields})
+        self.variants = material_variants(self.source, self.drafts)
         self.title(f'Материалы и расцветки — {self.path.name}')
         self.geometry('980x530')
         body = ttk.Frame(self, padding=12)
@@ -62,8 +91,7 @@ class MaterialEditor(tk.Toplevel):
         self.rows.bind('<Double-1>', lambda _: self.add_texture())
         actions = ttk.Frame(body)
         actions.pack(fill='x', pady=8)
-        for label, mode in (('Сохранить MLOD…', 'mlod'), ('Сохранить ODOL…', 'odol'),
-                            ('Собрать PBO…', 'pbo'), ('Обновить активный PBO…', 'update')):
+        for label, mode in SAVE_COMMANDS:
             ttk.Button(actions, text=label, command=lambda value=mode: self.save(value)).pack(side='left', padx=4)
         self.status = tk.StringVar(value='Выберите группу граней и добавьте нужную карту.')
         ttk.Label(body, textvariable=self.status, wraplength=900).pack(anchor='w')
@@ -82,6 +110,7 @@ class MaterialEditor(tk.Toplevel):
         self.native = result is not None
         if result is not None:
             self.slots, self.selections = result
+            self.state['_material_selections'] = self.selections
         self.status.set('Выберите группу граней и добавьте нужную карту.' if self.native else
                         'У ODOL можно собрать расцветку через конфиг, если у исходного предмета есть выделения.')
         self.refresh()
@@ -106,20 +135,24 @@ class MaterialEditor(tk.Toplevel):
                 done(job.result())
             except Exception as error:
                 self.status.set(str(error))
+                self._pending_save = None
+                return
+            if self._pending_save:
+                mode, self._pending_save = self._pending_save, None
+                self.after_idle(self.save, mode)
         self.after(40, check)
 
-    def assignments(self):
-        base = self.drafts['Базовый']
-        current = self.drafts.get(self.choice.get(), {})
-        return {slot: {**base.get(slot, {}), **current.get(slot, {})}
-                for slot in dict.fromkeys((*base, *current))}
+    def request_save(self, mode):
+        if self.busy:
+            self._pending_save = mode
+        else:
+            self.save(mode)
 
     def refresh(self, _event=None):
         self.variant_box.configure(values=list(dict.fromkeys((*self.variants, *self.drafts))))
         selected = self.rows.selection()
         self.rows.delete(*self.rows.get_children())
-        replacements = variant_look(self.variants.get(self.choice.get(), {}), self.selections)
-        assigned = self.assignments()
+        replacements, assigned = apply_material_variant(self.state, self.variants, self.choice.get())
         for row, slot in enumerate(self.slots):
             texture, material = replacements.get(slot, slot)
             maps = assigned.get(slot, {})
@@ -127,9 +160,7 @@ class MaterialEditor(tk.Toplevel):
                                                              ', '.join(maps) or '—'))
         if selected and self.rows.exists(selected[0]):
             self.rows.selection_set(selected[0])
-        self.state['_material_variant'] = self.choice.get()
-        self.state['_studio_refs'] = {group: replacements.get(slot, slot) for group, slot in self.refs.items()}
-        self.state['_studio_preview'] = {group: assigned[slot] for group, slot in self.refs.items() if slot in assigned}
+        self.app._sync_material_variant_selector()
         self.app._refresh_material_preview(self.idx)
 
     def add_variant(self):

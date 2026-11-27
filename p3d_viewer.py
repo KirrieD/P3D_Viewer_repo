@@ -21,7 +21,7 @@ from hub_appearance import find_hub_theme, read_hub_palette
 from viewer_controls import EDIT_FIELDS, TOGGLE_ACTIONS, binding_dialog, event_key, read_bindings
 from mesh_workspace import pick_triangle, scene_layout, transform_uv
 from uv_editor import UVEditor
-from item_material_editor import MaterialEditor
+from item_material_editor import MaterialEditor, SAVE_COMMANDS, apply_material_variant, material_variants
 from texture_conversion import CONVENTIONS, convert_texture, export_png
 
 try:
@@ -44,7 +44,7 @@ try:
 except Exception:
     EMBEDDED_CONFIGS = {}
 
-VERSION    = 'v0.1.71'
+VERSION    = 'v0.1.72'
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MIKERO     = r'C:\Program Files (x86)\Mikero\DePboTools\bin'
 DERAP_EXE  = os.path.join(MIKERO, 'DeRap.exe')
@@ -4382,6 +4382,11 @@ class App:
             ('Настройки интерфейса', self._open_theme_editor),
         ):
             self._btn(menu, label, command).pack(fill=tk.X, padx=10, pady=3)
+        self._sep(menu)
+        self._lbl(menu, 'СОХРАНЕНИЕ')
+        for label, mode in SAVE_COMMANDS:
+            self._btn(menu, label, lambda selected=mode: self._save_model_from_menu(selected)).pack(
+                fill=tk.X, padx=10, pady=3)
         # ПАНЕЛЬ: Материалы
         mats_panel = _make_panel('mats')
 
@@ -5474,6 +5479,15 @@ class App:
         f = parent or self._make_section('МАТЕРИАЛЫ')
         T = self._T()
         self._sep(f); self._lbl(f, 'УПРАВЛЕНИЕ МАТЕРИАЛАМИ')
+        variant_row = ttk.Frame(f)
+        variant_row.pack(fill=tk.X, padx=10, pady=(4, 0))
+        ttk.Label(variant_row, text='Расцветка').pack(side=tk.LEFT, padx=(0, 6))
+        self._material_variant_value = tk.StringVar(value='—')
+        self._material_variant_box = ttk.Combobox(variant_row, textvariable=self._material_variant_value,
+                                                  state='disabled', width=18)
+        self._material_variant_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._material_variant_box.bind('<<ComboboxSelected>>', self._select_material_variant)
+        self._button_tips.attach(self._material_variant_box, 'Показать выбранную расцветку активной модели.')
         self._btn(f, 'Текстуры и расцветки…', self._open_material_editor,
                   hint='Назначить карты группам граней, изменить расцветки и сохранить модель.').pack(
                       fill=tk.X, padx=10, pady=3)
@@ -9998,7 +10012,7 @@ class App:
         if current is not None and current.winfo_exists():
             if current.idx == self._active_idx:
                 current.lift()
-                return
+                return current
             current.close()
         def material_source(path):
             data = Path(path).read_bytes()
@@ -10011,11 +10025,51 @@ class App:
         self._material_editor = MaterialEditor(self, self._active_idx, state,
                                                IMAGE_TO_PAA, read_paa, material_source)
         self._apply_palette_recursive(self._material_editor)
+        return self._material_editor
+
+    def _save_model_from_menu(self, mode):
+        editor = self._open_material_editor()
+        if editor is not None:
+            editor.request_save(mode)
 
     def _refresh_material_preview(self, idx):
         if USE_GL and idx == self._active_idx:
             self.viewport._tex_bound_for_idx = None
             self._resolve_textures_for(idx)
+
+    def _active_material_variants(self, state):
+        return material_variants(self._material_sources.get(state.get('path')),
+                                 state.get('_material_drafts', {}))
+
+    def _sync_material_variant_selector(self):
+        box = getattr(self, '_material_variant_box', None)
+        if box is None:
+            return
+        state = self._models.get(self._active_idx)
+        if not state or state.get('status') != 'ready':
+            box.configure(values=(), state='disabled')
+            self._material_variant_value.set('—')
+            return
+        variants = self._active_material_variants(state)
+        selected = state.get('_material_variant')
+        box.configure(values=list(variants), state='readonly' if len(variants) > 1 else 'disabled')
+        self._material_variant_value.set(selected if selected in variants else next(iter(variants)))
+
+    def _select_material_variant(self, _event=None):
+        state = self._models.get(self._active_idx)
+        if not state or state.get('status') != 'ready':
+            return
+        name = self._material_variant_value.get()
+        variants = self._active_material_variants(state)
+        if name not in variants:
+            return
+        editor = getattr(self, '_material_editor', None)
+        if editor is not None and editor.winfo_exists() and editor.idx == self._active_idx:
+            editor.choice.set(name)
+            editor.refresh()
+        else:
+            apply_material_variant(state, variants, name)
+            self._refresh_material_preview(self._active_idx)
 
     def _open_nrm(self):
         p = filedialog.askopenfilename(title='Карта нормалей (_nohq.paa)',
@@ -10105,6 +10159,7 @@ class App:
         prev_active_idx = self._active_idx
         self._active_idx = idx
         self._restore_model_state(state)
+        self._sync_material_variant_selector()
         # Обновить GL
         if USE_GL and self.pts:
             self.viewport.pan_x = 0.0
@@ -10171,6 +10226,7 @@ class App:
             if was_active:
                 _dbg(f'_close_model: clearing active state...')
                 self._active_idx = None
+                self._sync_material_variant_selector()
                 self.current_file = None
                 self._raw_model = None
                 self.pts = self.uvs = self.nrms = self.tris = []
@@ -11454,16 +11510,18 @@ class App:
         if state.get('_studio_refs'):
             surface_data = {**surface_data, 'surface_textures': state['_studio_refs']}
         cache_key = _surface_cache_key(materials, state.get('tex_hint', ''), surface_data)
+        pending = state.get('_texture_job')
+        if pending and pending[0] != cache_key:
+            state.pop('_texture_job')
+            pending[1].cancel()
+            pending = None
         if state.get('tex_data', {}).get('key') == cache_key:
             self._bind_textures_for_model(idx)
             return
-        pending = state.get('_texture_job')
-        if pending and pending[0] == cache_key:
+        if pending:
             return
         if not hasattr(self, '_texture_executor'):
             self._texture_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='textures')
-        if pending:
-            pending[1].cancel()
         future = self._texture_executor.submit(self._prepare_model_textures, state['path'], cache_key)
         job = state['_texture_job'] = (cache_key, future)
 

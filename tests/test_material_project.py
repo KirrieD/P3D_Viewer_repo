@@ -2,11 +2,28 @@ import unittest
 from types import SimpleNamespace
 
 from material_project import material_text, resource_path, texture_subfolder, variant_look
-from item_material_editor import MaterialEditor
+from item_material_editor import MaterialEditor, apply_material_variant, material_variants
 from item_pbo import render_item_config
 
 
 class MaterialProjectTests(unittest.TestCase):
+    def test_selects_config_and_draft_variants_without_changing_group_identity(self):
+        slot = ('base.paa', 'base.rvmat')
+        source = (None, None, {'sand': (SimpleNamespace(name='Sand'),
+                  {'hiddenselections': ('{"camo"}', ''), 'hiddenselectionstextures': ('{"sand.paa"}', '')}, '')})
+        draft = {'_co': ('Textures/Pouch/custom_co.paa', 'custom.paa', None)}
+        state = {'raw': {'surface_textures': {'body': list(slot)}, 'selection_material_slots': {'camo': [list(slot)]}},
+                 '_material_drafts': {'Custom': {slot: draft}}}
+        variants = material_variants(source, state['_material_drafts'])
+        self.assertEqual(list(variants), ['Базовый', 'Sand', 'Custom'])
+        apply_material_variant(state, variants, 'Sand')
+        self.assertEqual(state['_studio_refs']['body'], ('sand.paa', 'base.rvmat'))
+        apply_material_variant(state, variants, 'Custom')
+        self.assertEqual(state['_studio_preview']['body'], draft)
+        apply_material_variant(state, variants, 'Базовый')
+        self.assertEqual(state['_studio_refs']['body'], slot)
+        self.assertEqual(state['_studio_preview'], {})
+
     def test_paths_remain_inside_addon(self):
         self.assertEqual(resource_path('MyMod/Data', 'Pack_co.paa'), 'MyMod/Data/Pack_co.paa')
         for path in ('../data', 'C:/data', '/data', 'data//textures'):

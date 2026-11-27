@@ -7,6 +7,19 @@ from p3d_viewer import App
 
 
 class ViewerResponsivenessTests(unittest.TestCase):
+    def test_reselecting_cached_variant_discards_an_older_texture_job(self):
+        key = (('body',), '', (('body', ('base.paa', '')),))
+        future = Future()
+        future.set_running_or_notify_cancel()
+        state = {'status': 'ready', 'mat_groups': [('body', [])], 'path': 'model.p3d',
+                 '_studio_refs': {'body': ('base.paa', '')}, 'tex_data': {'key': key},
+                 '_texture_job': (('another variant',), future)}
+        app = SimpleNamespace(_models={0: state}, _bind_textures_for_model=Mock())
+        with patch('p3d_viewer.USE_GL', True):
+            App._resolve_textures_for(app, 0)
+        self.assertNotIn('_texture_job', state)
+        app._bind_textures_for_model.assert_called_once_with(0)
+
     def test_transform_refreshes_only_coordinates(self):
         variables = {axis: Mock() for axis in 'XYZ'}
         app = SimpleNamespace(_raw_model={'proxies': [{'pos': [1, 2, 3]}]},
